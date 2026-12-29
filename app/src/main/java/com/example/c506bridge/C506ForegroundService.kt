@@ -27,21 +27,25 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
         const val NOTIFICATION_ID = 1001
         const val ACTION_START = "com.example.c506bridge.ACTION_START"
         const val ACTION_STOP = "com.example.c506bridge.ACTION_STOP"
+        const val EXTRA_AUTO_CONNECT = "extra_auto_connect"
 
         private val BACKOFF_MS = longArrayOf(5_000L, 10_000L, 20_000L, 30_000L)
 
-        fun start(context: Context) {
+        fun start(context: Context, autoConnect: Boolean = true) {
             val intent = Intent(context, C506ForegroundService::class.java).apply {
                 action = ACTION_START
+                putExtra(EXTRA_AUTO_CONNECT, autoConnect)
             }
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (_: Exception) {
+                // Ignore ForegroundServiceStartNotAllowedException on restricted backgrounds
+            }
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, C506ForegroundService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            C506BleManager.disconnect()
+            context.stopService(Intent(context, C506ForegroundService::class.java))
         }
     }
 
@@ -69,17 +73,23 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
 
         stoppedByUser = false
         val notif = buildNotification(C506BleManager.statusDetail)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notif)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notif)
+            }
+        } catch (_: Exception) {
+            stopSelf()
+            return START_NOT_STICKY
         }
 
-        if (C506BleManager.state == C506BleManager.ConnState.DISCONNECTED) {
+        val shouldAutoConnect = intent?.getBooleanExtra(EXTRA_AUTO_CONNECT, true) ?: true
+        if (shouldAutoConnect && C506BleManager.state == C506BleManager.ConnState.DISCONNECTED) {
             C506BleManager.reconnectLast(this)
         }
         return START_STICKY

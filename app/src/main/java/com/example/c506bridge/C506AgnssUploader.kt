@@ -88,6 +88,7 @@ class C506AgnssUploader(
                 log("AGNSS TransformStart resp: ready=$readyStatus devMtu=$devMtu usingMtu=$negotiatedMtu")
                 if (readyStatus != 0) {
                     phase = Phase.IDLE
+                    fileBytes = ByteArray(0)
                     onError("Device not ready for upload (readyStatus=$readyStatus)")
                     return true
                 }
@@ -123,12 +124,14 @@ class C506AgnssUploader(
         val info = SrapProtocol.parseFileInfoResponse(data) ?: return false
         if (info.errorCode != 0) {
             phase = Phase.IDLE
+            fileBytes = ByteArray(0)
             onError("AGNSS FileInfo rejected (errorCode=${info.errorCode})")
             return true
         }
         responseAskType = info.responseType
         windowSize = info.sendPackageNumber
-        val resumeByteOffset = info.fileLength.toInt().coerceAtLeast(0)
+        val rawResume = info.fileLength.toInt()
+        val resumeByteOffset = if (rawResume in 1 until fileBytes.size) rawResume else 0
         nextIndex1Based = (resumeByteOffset / chunkSize) + 1
         sentInBatch = 0
         log("AGNSS FileInfo OK: askType=$responseAskType window=$windowSize resumeOffset=$resumeByteOffset startIdx=$nextIndex1Based")
@@ -143,6 +146,7 @@ class C506AgnssUploader(
             val err = data[8].toInt() and 0xFF
             if (err != 0) {
                 phase = Phase.IDLE
+                fileBytes = ByteArray(0)
                 onError("AGNSS packet error from device (code=$err)")
                 return true
             }
@@ -172,7 +176,7 @@ class C506AgnssUploader(
                 onProgress(idx, totalPackages)
             }
             val needAck = (responseAskType == 1) ||
-                (windowSize > 0 && idx % windowSize == 0) ||
+                (windowSize > 0 && sentInBatch >= windowSize) ||
                 (idx == totalPackages)
             if (needAck) {
                 phase = Phase.AWAIT_WINDOW_ACK

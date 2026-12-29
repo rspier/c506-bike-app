@@ -332,6 +332,10 @@ object C506BleManager {
             log("Cannot list rides: not ready")
             return false
         }
+        if (agnssUploader?.isBusy == true) {
+            log("Cannot list rides: AGNSS upload in progress")
+            return false
+        }
         val dl = ensureFitDownloader() ?: return false
         dl.listRides(info.primaryNodeAddress, fileType) { files ->
             log("Found ${files.size} ride file(s): $files")
@@ -344,6 +348,10 @@ object C506BleManager {
         val info = nodeInfo
         if (state != ConnState.READY || info == null) {
             log("Cannot download ride: not ready")
+            return false
+        }
+        if (agnssUploader?.isBusy == true) {
+            log("Cannot download ride: AGNSS upload in progress")
             return false
         }
         val dl = ensureFitDownloader() ?: return false
@@ -582,7 +590,11 @@ object C506BleManager {
             value: ByteArray
         ) {
             if (gatt !== bluetoothGatt) return
-            handleIncoming(characteristic.uuid.toString().substring(4, 8), value)
+            val shortUuid = characteristic.uuid.toString().substring(4, 8)
+            val copy = value.copyOf()
+            mainHandler.post {
+                if (gatt === bluetoothGatt) handleIncoming(shortUuid, copy)
+            }
         }
 
         @Deprecated("Deprecated in API 33")
@@ -593,8 +605,11 @@ object C506BleManager {
             if (gatt !== bluetoothGatt) return
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                 @Suppress("DEPRECATION")
-                val value = characteristic.value ?: return
-                handleIncoming(characteristic.uuid.toString().substring(4, 8), value)
+                val value = characteristic.value?.copyOf() ?: return
+                val shortUuid = characteristic.uuid.toString().substring(4, 8)
+                mainHandler.post {
+                    if (gatt === bluetoothGatt) handleIncoming(shortUuid, value)
+                }
             }
         }
 

@@ -31,6 +31,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     private val foundLabels = mutableListOf<String>()
     private var deviceAdapter: ArrayAdapter<String>? = null
     private var deviceDialog: AlertDialog? = null
+    private var rideListDialog: AlertDialog? = null
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -120,7 +121,8 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
                     Toast.makeText(this, "No FIT rides found on C506", Toast.LENGTH_SHORT).show()
                     return@requestRideList
                 }
-                AlertDialog.Builder(this)
+                rideListDialog?.dismiss()
+                rideListDialog = AlertDialog.Builder(this)
                     .setTitle("Download Ride (.fit)")
                     .setItems(files.toTypedArray()) { _, which ->
                         val name = files[which]
@@ -128,10 +130,11 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
                         C506BleManager.downloadRide(name, SrapProtocol.FILE_TYPE_FIT)
                     }
                     .setNegativeButton("Close", null)
+                    .setOnDismissListener { rideListDialog = null }
                     .show()
             }
             if (!started) {
-                Toast.makeText(this, "Connect to C506 first", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Connect to C506 first (or wait for transfer)", Toast.LENGTH_SHORT).show()
             }
         }
         findViewById<MaterialButton>(R.id.btnUploadAgnss).setOnClickListener {
@@ -157,6 +160,8 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     override fun onStop() {
         deviceDialog?.dismiss()
         deviceDialog = null
+        rideListDialog?.dismiss()
+        rideListDialog = null
         C506BleManager.removeListener(this)
         super.onStop()
     }
@@ -190,7 +195,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
                     deviceDialog = null
                     foundDevices.getOrNull(which)?.let {
                         C506BleManager.connect(this, it)
-                        C506ForegroundService.start(this)
+                        C506ForegroundService.start(this, autoConnect = false)
                     }
                 }
                 .setNegativeButton("Cancel") { dialog, _ ->

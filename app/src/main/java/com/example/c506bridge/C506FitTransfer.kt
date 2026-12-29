@@ -4,14 +4,18 @@ import android.content.ContentValues
 import android.content.Context
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.Executors
 
 /**
  * State machine for downloading recorded .fit ride files from the Magene C506
  * over SRAP (CC05 control + CC06 bulk data).
+ * All state mutations run on mainHandler; disk I/O runs on a background executor.
  */
 class C506FitDownloader(
     private val context: Context,
@@ -21,6 +25,9 @@ class C506FitDownloader(
     private val onError: (String) -> Unit
 ) {
     private enum class Phase { IDLE, AWAIT_LIST, AWAIT_INFO, RECEIVING }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
 
     private var phase = Phase.IDLE
     private var nodeAddress: Byte = 0
@@ -42,6 +49,10 @@ class C506FitDownloader(
         fileType: Byte = SrapProtocol.FILE_TYPE_FIT,
         onResult: (List<String>) -> Unit
     ) {
+        if (phase != Phase.IDLE) {
+            onError("Another transfer is already in progress")
+            return
+        }
         nodeAddress = nodeAddr
         currentFileType = fileType
         listCallback = onResult
@@ -154,10 +165,10 @@ class C506FitDownloader(
             chunks[idx0] = pkt.payload
             receivedCount++
         }
-        if (receivedCount % 10 == 0 || pkt.index == expectedPackages) {
+        if (receivedCount % 10 == 0 || receivedCount == expectedPackages) {
             log("FIT progress: $receivedCount / $expectedPackages packets (last idx=${pkt.index})")
         }
-        if (pkt.index >= expectedPackages || receivedCount >= expectedPackages) {
+        if (receivedCount >= expectedPackages) {
             finishDownload()
         }
         return true
@@ -170,24 +181,40 @@ class C506FitDownloader(
             if (c != null) out.write(c) else missing++
         }
         val bytes = out.toByteArray()
+        val key = currentKey
+        val expectedLen = expectedLength
+        val crc = expectedCrc
+        val node = nodeAddress
         chunks = emptyArray()
         phase = Phase.IDLE
 
         if (missing > 0) {
-            sendControl(SrapProtocol.buildFileDoneAck(nodeAddress, 0x01))
-            sendControl(SrapProtocol.buildSyncEnd(nodeAddress))
+            sendControl(SrapProtocol.buildFileDoneAck(node, 0x01))
+            sendControl(SrapProtocol.buildSyncEnd(node))
             onError("Incomplete download: missing $missing / $expectedPackages packets")
             return
         }
 
-        sendControl(SrapProtocol.buildFileDoneAck(nodeAddress, 0x00))
-        sendControl(SrapProtocol.buildSyncEnd(nodeAddress))
+        sendControl(SrapProtocol.buildFileDoneAck(node, 0x00))
+        sendControl(SrapProtocol.buildSyncEnd(node))
 
-        val safeName = currentKey.ifBlank { "ride_${System.currentTimeMillis()}.fit" }
+        val rawName = key.ifBlank { "ride_${System.currentTimeMillis()}.fit" }
             .let { if (it.endsWith(".fit", ignoreCase = true)) it else "$it.fit" }
-        val savedPath = saveFitToDownloads(safeName, bytes)
-        log("FIT saved: $savedPath (${bytes.size} bytes; expected=$expectedLength, device CRC=0x%04X)".format(expectedCrc))
-        onSaved(savedPath, bytes.size)
+        val safeName = File(rawName).name
+
+        ioExecutor.execute {
+            try {
+                val savedPath = saveFitToDownloads(safeName, bytes)
+                mainHandler.post {
+                    log("FIT saved: $savedPath (${bytes.size} bytes; expected=$expectedLen, device CRC=0x%04X)".format(crc))
+                    onSaved(savedPath, bytes.size)
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    onError("Failed to save FIT file '$safeName': ${e.message}")
+                }
+            }
+        }
     }
 
     private fun saveFitToDownloads(fileName: String, bytes: ByteArray): String {
