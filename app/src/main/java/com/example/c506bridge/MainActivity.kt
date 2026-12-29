@@ -292,6 +292,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         }
         items.add("Incoming Call Test")
         items.add("Call Hangup Test")
+        items.add("Test Emoji (raw)")
 
         iconProbeDialog?.dismiss()
         iconProbeDialog = AlertDialog.Builder(this)
@@ -305,6 +306,15 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
                     maxOrigin + 1 -> {
                         C506BleManager.sendPhoneHangup()
                         Toast.makeText(this, "Sent hangup test", Toast.LENGTH_SHORT).show()
+                    }
+                    maxOrigin + 2 -> {
+                        C506BleManager.sendNotification(
+                            SrapProtocol.ORIGIN_OTHER,
+                            "Emoji",
+                            "Hi 😀🚴❤️👍🔥🎉",
+                            sanitize = false
+                        )
+                        Toast.makeText(this, "Sent raw emoji test", Toast.LENGTH_SHORT).show()
                     }
                     else -> {
                         val originId = (which + 1).toByte()

@@ -50,21 +50,38 @@ object NotificationFormatter {
         }
 
         // The C506's short popup banner displays the hardcoded origin label (e.g. "OTHER")
-        // instead of the title field, so put app/sender right at the start of the message body.
+        // instead of the title field, so put a compact 3-char sender tag at the front of message.
         val bannerText = if (isCall) {
             cleanText
         } else {
-            buildBannerText(displayTitle, cleanText)
+            buildCompactBannerText(baseTitle, cleanText)
         }
 
         return Formatted(origin = origin, title = displayTitle, text = bannerText, isCall = isCall)
     }
 
-    private fun buildBannerText(senderHeader: String, body: String): String {
-        if (senderHeader.isBlank()) return body
-        if (body.isBlank()) return senderHeader
-        if (body.startsWith("$senderHeader:", ignoreCase = true)) return body
-        return "$senderHeader: $body"
+    private fun buildCompactBannerText(sender: String, body: String): String {
+        // For group MessagingStyle bodies already formatted as "Alice: text", shorten "Alice" to "Ali"
+        val colonIdx = body.indexOf(':')
+        if (colonIdx in 2..24) {
+            val inlineSender = body.substring(0, colonIdx).trim()
+            val rest = body.substring(colonIdx + 1).trim()
+            if (rest.isNotEmpty() && inlineSender.split(' ').size <= 2) {
+                val tag = shortSenderTag(inlineSender)
+                if (tag.isNotEmpty()) return "$tag: $rest"
+            }
+        }
+        val tag = shortSenderTag(sender)
+        return when {
+            tag.isEmpty() -> body
+            body.isEmpty() -> tag
+            else -> "$tag: $body"
+        }
+    }
+
+    private fun shortSenderTag(name: String): String {
+        val letters = name.trim().filter { it.isLetterOrDigit() }
+        return letters.take(3)
     }
 
     private fun shortAppLabel(label: String): String {

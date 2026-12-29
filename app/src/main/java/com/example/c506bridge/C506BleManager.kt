@@ -312,10 +312,22 @@ object C506BleManager {
         }
     }
 
-    fun sendNotification(origin: Byte, title: String, message: String): Boolean {
+    fun sendNotification(
+        origin: Byte,
+        title: String,
+        message: String,
+        sanitize: Boolean = true
+    ): Boolean {
         val info = nodeInfo
         if (state != ConnState.READY || info == null) return false
-        val pkt = SrapProtocol.buildNotification(info.primaryNodeAddress, negotiatedMtu, origin, title, message)
+        val pkt = SrapProtocol.buildNotification(
+            info.primaryNodeAddress,
+            negotiatedMtu,
+            origin,
+            title,
+            message,
+            sanitize = sanitize
+        )
         enqueueGattOp {
             log("TX NOTIFY [$origin] (${pkt.size}B): ${SrapProtocol.bytesToHex(pkt)}")
             writeCharacteristicNoResp(cc05, pkt)

@@ -137,10 +137,11 @@ object SrapProtocol {
         origin: Byte,
         title: String,
         message: String,
-        maxTitleCap: Int = 40
+        maxTitleCap: Int = 40,
+        sanitize: Boolean = true
     ): ByteArray {
-        val cleanTitle = sanitizeForDevice(title)
-        val cleanMsg = sanitizeForDevice(message)
+        val cleanTitle = if (sanitize) sanitizeForDevice(title) else title
+        val cleanMsg = if (sanitize) sanitizeForDevice(message) else message
         val maxTitleBytes = (mtu - 3 - 8).coerceIn(0, maxTitleCap)
         val titleBytes = truncateUtf8(cleanTitle, maxTitleBytes, addEllipsis = true)
         val maxMsgBytes = (mtu - 7 - titleBytes.size - 4).coerceAtLeast(0).coerceAtMost(255)
