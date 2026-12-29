@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -16,16 +17,28 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.DrawableCompat
+import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
 import com.google.android.material.materialswitch.MaterialSwitch
 
 class MainActivity : AppCompatActivity(), C506BleManager.Listener {
 
-    private lateinit var tvStatus: TextView
+    private lateinit var toolbar: MaterialToolbar
+    private lateinit var cardSetup: MaterialCardView
+    private lateinit var btnBlePerms: MaterialButton
+    private lateinit var btnNotifAccess: MaterialButton
+    private lateinit var viewStatusDot: View
+    private lateinit var tvStatusHeadline: TextView
+    private lateinit var tvStatusDetail: TextView
+    private lateinit var btnConnectToggle: MaterialButton
+    private lateinit var switchForward: MaterialSwitch
+    private lateinit var cardDebugLog: MaterialCardView
     private lateinit var tvLog: TextView
     private lateinit var scrollLog: ScrollView
-    private lateinit var switchForward: MaterialSwitch
 
     private val foundDevices = mutableListOf<BluetoothDevice>()
     private val foundLabels = mutableListOf<String>()
@@ -45,6 +58,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
             if (allGranted) "Bluetooth permissions granted" else "Some permissions denied",
             Toast.LENGTH_SHORT
         ).show()
+        refreshSetupCard()
     }
 
     private val agnssPickerLauncher = registerForActivityResult(
@@ -70,58 +84,71 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         setContentView(R.layout.activity_main)
         C506BleManager.init(applicationContext)
 
-        tvStatus = findViewById(R.id.tvStatus)
+        toolbar = findViewById(R.id.toolbar)
+        cardSetup = findViewById(R.id.cardSetup)
+        btnBlePerms = findViewById(R.id.btnBlePerms)
+        btnNotifAccess = findViewById(R.id.btnNotifAccess)
+        viewStatusDot = findViewById(R.id.viewStatusDot)
+        tvStatusHeadline = findViewById(R.id.tvStatusHeadline)
+        tvStatusDetail = findViewById(R.id.tvStatusDetail)
+        btnConnectToggle = findViewById(R.id.btnConnectToggle)
+        switchForward = findViewById(R.id.switchForward)
+        cardDebugLog = findViewById(R.id.cardDebugLog)
         tvLog = findViewById(R.id.tvLog)
         scrollLog = findViewById(R.id.scrollLog)
-        switchForward = findViewById(R.id.switchForward)
+
         findViewById<TextView>(R.id.tvBuildFooter).text =
             "v${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_HASH}) • ${BuildConfig.BUILD_TIME}"
+
+        setupToolbarMenu()
 
         switchForward.setOnCheckedChangeListener { _, isChecked ->
             C506BleManager.setForwardingEnabled(this, isChecked)
         }
 
-        findViewById<MaterialButton>(R.id.btnBlePerms).setOnClickListener {
-            requestBlePermissions()
-        }
-        findViewById<MaterialButton>(R.id.btnNotifAccess).setOnClickListener {
+        btnBlePerms.setOnClickListener { requestBlePermissions() }
+        btnNotifAccess.setOnClickListener {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         }
-        findViewById<MaterialButton>(R.id.btnScan).setOnClickListener {
-            if (!hasBlePermissions()) {
-                requestBlePermissions()
-                return@setOnClickListener
+
+        btnConnectToggle.setOnClickListener {
+            when (C506BleManager.state) {
+                C506BleManager.ConnState.DISCONNECTED -> {
+                    if (!hasBlePermissions()) {
+                        requestBlePermissions()
+                        return@setOnClickListener
+                    }
+                    foundDevices.clear()
+                    foundLabels.clear()
+                    deviceAdapter?.notifyDataSetChanged()
+                    deviceDialog?.dismiss()
+                    deviceDialog = null
+                    C506BleManager.startScan(this)
+                }
+                C506BleManager.ConnState.SCANNING -> {
+                    C506BleManager.stopScan()
+                }
+                else -> {
+                    C506ForegroundService.stop(this)
+                }
             }
-            foundDevices.clear()
-            foundLabels.clear()
-            deviceAdapter?.notifyDataSetChanged()
-            deviceDialog?.dismiss()
-            deviceDialog = null
-            C506BleManager.startScan(this)
         }
-        findViewById<MaterialButton>(R.id.btnDisconnect).setOnClickListener {
-            C506ForegroundService.stop(this)
-        }
-        findViewById<MaterialButton>(R.id.btnTestNotify).setOnClickListener {
-            val ok = C506BleManager.sendNotification(
-                SrapProtocol.ORIGIN_OTHER,
-                "C506 Bridge",
-                "Offline test notification OK"
-            )
-            if (!ok) {
-                Toast.makeText(this, "Connect to C506 first", Toast.LENGTH_SHORT).show()
-            }
+
+        findViewById<MaterialButton>(R.id.btnAppFilter).setOnClickListener {
+            showAppFilterDialog()
         }
         findViewById<MaterialButton>(R.id.btnSyncTime).setOnClickListener {
-            if (!C506BleManager.syncTime()) {
-                Toast.makeText(this, "Connect to C506 first", Toast.LENGTH_SHORT).show()
+            if (C506BleManager.syncTime()) {
+                Toast.makeText(this, "Time synced to C506", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Connect to your C506 first", Toast.LENGTH_SHORT).show()
             }
         }
         findViewById<MaterialButton>(R.id.btnListRides).setOnClickListener {
             val started = C506BleManager.requestRideList(SrapProtocol.FILE_TYPE_FIT) { files ->
                 if (isFinishing || isDestroyed) return@requestRideList
                 if (files.isEmpty()) {
-                    Toast.makeText(this, "No FIT rides found on C506", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "No rides found on C506", Toast.LENGTH_SHORT).show()
                     return@requestRideList
                 }
                 rideListDialog?.dismiss()
@@ -137,37 +164,107 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
                     .show()
             }
             if (!started) {
-                Toast.makeText(this, "Connect to C506 first (or wait for transfer)", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Connect to your C506 first", Toast.LENGTH_SHORT).show()
             }
         }
-        findViewById<MaterialButton>(R.id.btnUploadAgnss).setOnClickListener {
-            if (C506BleManager.state != C506BleManager.ConnState.READY) {
-                Toast.makeText(this, "Connect to C506 first", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            agnssPickerLauncher.launch(arrayOf("*/*"))
-        }
-        findViewById<MaterialButton>(R.id.btnAppFilter).setOnClickListener {
-            showAppFilterDialog()
-        }
-        findViewById<MaterialButton>(R.id.btnProbeIcons).setOnClickListener {
-            if (C506BleManager.state != C506BleManager.ConnState.READY) {
-                Toast.makeText(this, "Connect to C506 first", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            showIconProbeDialog()
-        }
+
         findViewById<MaterialButton>(R.id.btnClearLog).setOnClickListener {
             C506BleManager.clearLog()
             tvLog.text = ""
         }
+        findViewById<MaterialButton>(R.id.btnHideLog).setOnClickListener {
+            setDebugLogVisible(false)
+        }
     }
+
+    private fun setupToolbarMenu() {
+        toolbar.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                R.id.menu_test_notify -> {
+                    val ok = C506BleManager.sendNotification(
+                        SrapProtocol.ORIGIN_OTHER,
+                        "C506 Bridge",
+                        "CB: Test alert OK"
+                    )
+                    Toast.makeText(
+                        this,
+                        if (ok) "Test notification sent" else "Connect to your C506 first",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    true
+                }
+                R.id.menu_probe_icons -> {
+                    if (C506BleManager.state != C506BleManager.ConnState.READY) {
+                        Toast.makeText(this, "Connect to your C506 first", Toast.LENGTH_SHORT).show()
+                    } else {
+                        showIconProbeDialog()
+                    }
+                    true
+                }
+                R.id.menu_upload_agnss -> {
+                    if (C506BleManager.state != C506BleManager.ConnState.READY) {
+                        Toast.makeText(this, "Connect to your C506 first", Toast.LENGTH_SHORT).show()
+                    } else {
+                        agnssPickerLauncher.launch(arrayOf("*/*"))
+                    }
+                    true
+                }
+                R.id.menu_notif_access -> {
+                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    true
+                }
+                R.id.menu_ble_perms -> {
+                    requestBlePermissions()
+                    true
+                }
+                R.id.menu_toggle_log -> {
+                    setDebugLogVisible(cardDebugLog.visibility != View.VISIBLE)
+                    true
+                }
+                R.id.menu_clear_log -> {
+                    C506BleManager.clearLog()
+                    tvLog.text = ""
+                    Toast.makeText(this, "Debug log cleared", Toast.LENGTH_SHORT).show()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun setDebugLogVisible(visible: Boolean) {
+        cardDebugLog.visibility = if (visible) View.VISIBLE else View.GONE
+        toolbar.menu.findItem(R.id.menu_toggle_log)?.title =
+            if (visible) "Hide Debug Log" else "Show Debug Log"
+        if (visible) {
+            scrollLog.post { scrollLog.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun refreshSetupCard() {
+        val btOk = hasBlePermissions()
+        val notifOk = hasNotificationAccess()
+        cardSetup.visibility = if (btOk && notifOk) View.GONE else View.VISIBLE
+        btnBlePerms.isEnabled = !btOk
+        btnBlePerms.text = if (btOk) "Bluetooth OK" else "Bluetooth"
+        btnNotifAccess.isEnabled = !notifOk
+        btnNotifAccess.text = if (notifOk) "Notifications OK" else "Notifications"
+    }
+
+    private fun hasNotificationAccess(): Boolean =
+        NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
 
     override fun onStart() {
         super.onStart()
         switchForward.isChecked = C506BleManager.isForwardingEnabled(this)
+        refreshSetupCard()
         tvLog.text = ""
         C506BleManager.addListener(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshSetupCard()
     }
 
     override fun onStop() {
@@ -184,7 +281,45 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     }
 
     override fun onStateChanged(state: C506BleManager.ConnState, detail: String) {
-        tvStatus.text = detail
+        val (dotColor, headline, subtitle, buttonLabel) = when (state) {
+            C506BleManager.ConnState.DISCONNECTED -> Quad(
+                Color.parseColor("#9CA3AF"),
+                "Not connected",
+                "Tap Connect to pair with your Magene C506.",
+                "Connect"
+            )
+            C506BleManager.ConnState.SCANNING -> Quad(
+                Color.parseColor("#F59E0B"),
+                "Searching...",
+                "Make sure your C506 is awake and nearby.",
+                "Cancel"
+            )
+            C506BleManager.ConnState.CONNECTING -> Quad(
+                Color.parseColor("#F59E0B"),
+                "Connecting...",
+                detail,
+                "Disconnect"
+            )
+            C506BleManager.ConnState.HANDSHAKING -> Quad(
+                Color.parseColor("#F59E0B"),
+                "Setting up...",
+                "Reading device info from C506.",
+                "Disconnect"
+            )
+            C506BleManager.ConnState.READY -> {
+                val info = C506BleManager.nodeInfo
+                val sub = if (info != null) {
+                    "Firmware ${info.firmwareVersion} • Auto-reconnect active"
+                } else {
+                    detail
+                }
+                Quad(Color.parseColor("#10B981"), "Connected", sub, "Disconnect")
+            }
+        }
+        viewStatusDot.background?.mutate()?.let { DrawableCompat.setTint(it, dotColor) }
+        tvStatusHeadline.text = headline
+        tvStatusDetail.text = subtitle
+        btnConnectToggle.text = buttonLabel
     }
 
     override fun onLogLine(line: String) {
@@ -193,7 +328,9 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         } else {
             tvLog.append("\n$line")
         }
-        scrollLog.post { scrollLog.fullScroll(View.FOCUS_DOWN) }
+        if (cardDebugLog.visibility == View.VISIBLE) {
+            scrollLog.post { scrollLog.fullScroll(View.FOCUS_DOWN) }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -206,7 +343,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
             val adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, foundLabels)
             deviceAdapter = adapter
             deviceDialog = AlertDialog.Builder(this)
-                .setTitle("Select C506 / Magene Device")
+                .setTitle("Select Your C506")
                 .setAdapter(adapter) { dialog, which ->
                     dialog.dismiss()
                     deviceDialog = null
@@ -266,7 +403,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         val muted = C506BleManager.getMutedApps(this)
         val entries = pkgSet.map { pkg ->
             val label = NotificationFormatter.getAppLabel(this, pkg).ifBlank { pkg }
-            pkg to "$label"
+            pkg to label
         }.sortedBy { it.second.lowercase() }
 
         val labels = entries.map { it.second }.toTypedArray()
@@ -347,4 +484,6 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     private fun requestBlePermissions() {
         permLauncher.launch(requiredBlePermissions())
     }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }

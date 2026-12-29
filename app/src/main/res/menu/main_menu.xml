@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <item
+        android:id="@+id/menu_test_notify"
+        android:title="Send Test Notification"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/menu_probe_icons"
+        android:title="Probe Icons &amp; Calls"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/menu_upload_agnss"
+        android:title="Upload AGNSS File (.bin)"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/menu_notif_access"
+        android:title="Notification Access Settings"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/menu_ble_perms"
+        android:title="Bluetooth Permissions"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/menu_toggle_log"
+        android:title="Show Debug Log"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/menu_clear_log"
+        android:title="Clear Debug Log"
+        app:showAsAction="never" />
+</menu>
