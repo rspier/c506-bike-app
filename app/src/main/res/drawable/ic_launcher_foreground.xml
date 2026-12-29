@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Bike computer body -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M36,28 L72,28 C76.4,28 80,31.6 80,36 L80,70 C80,74.4 76.4,78 72,78 L36,78 C31.6,78 28,74.4 28,70 L28,36 C28,31.6 31.6,28 36,28 Z" />
+
+    <!-- Screen cutout -->
+    <path
+        android:fillColor="#0F766E"
+        android:pathData="M37,35 L71,35 C72.7,35 74,36.3 74,38 L74,64 C74,65.7 72.7,67 71,67 L37,67 C35.3,67 34,65.7 34,64 L34,38 C34,36.3 35.3,35 37,35 Z" />
+
+    <!-- Wireless / BLE arc waves inside screen -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M43,53 A11,11 0 0,1 65,53"
+        android:strokeColor="#5EEAD4"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.2" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M48,57 A6,6 0 0,1 60,57"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.2" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,60 m-2.6,0 a2.6,2.6 0 1,0 5.2,0 a2.6,2.6 0 1,0 -5.2,0" />
+
+    <!-- Bottom button pill -->
+    <path
+        android:fillColor="#14B8A6"
+        android:pathData="M49,71 L59,71 C60.1,71 61,71.9 61,73 C61,74.1 60.1,75 59,75 L49,75 C47.9,75 47,74.1 47,73 C47,71.9 47.9,71 49,71 Z" />
+</vector>
