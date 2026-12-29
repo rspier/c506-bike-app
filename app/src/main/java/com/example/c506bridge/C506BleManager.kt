@@ -34,10 +34,14 @@ object C506BleManager {
         fun onStateChanged(state: ConnState, detail: String)
         fun onLogLine(line: String)
         fun onDeviceFound(device: BluetoothDevice, name: String, rssi: Int)
+        fun onTransferProgress(label: String, current: Int, total: Int) {}
+        fun onTransferComplete(label: String, savedUri: android.net.Uri?, savedName: String?) {}
+        fun onTransferError(error: String) {}
     }
 
     private const val PREFS_NAME = "c506_bridge_prefs"
     private const val KEY_FORWARD_ENABLED = "forward_enabled"
+    private const val KEY_AUTO_SYNC_TIME = "auto_sync_time"
     private const val KEY_LAST_ADDRESS = "last_device_address"
     private const val KEY_MUTED_APPS = "muted_apps"
     private const val KEY_SEEN_APPS = "seen_apps"
