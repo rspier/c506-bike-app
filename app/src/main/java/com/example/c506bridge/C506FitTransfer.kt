@@ -25,17 +25,20 @@ class C506FitDownloader(
     private val onSaved: (path: String, uri: android.net.Uri?, sizeBytes: Int) -> Unit,
     private val onError: (String) -> Unit
 ) {
-    private enum class Phase { IDLE, AWAIT_LIST, AWAIT_INFO, RECEIVING }
+    private enum class Phase { IDLE, AWAIT_LIST, AWAIT_INFO, RECEIVING, SAVING }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "c506-fit-io").apply { isDaemon = true }
+    }
 
     private var phase = Phase.IDLE
+    private var transferGen = 0L
     private var nodeAddress: Byte = 0
     private var currentFileType: Byte = SrapProtocol.FILE_TYPE_FIT
     private var currentKey: String = ""
     private var listCallback: ((List<String>) -> Unit)? = null
-    private val accumulatedFiles = mutableListOf<String>()
+    private val listFramesByIndex = linkedMapOf<Int, List<String>>()
 
     private var expectedLength: Long = 0
     private var expectedPackages: Int = 0
@@ -49,10 +52,10 @@ class C506FitDownloader(
     private fun armTimeout(timeoutMs: Long = TRANSFER_TIMEOUT_MS) {
         clearTimeout()
         val r = Runnable {
-            if (phase == Phase.IDLE) return@Runnable
+            if (phase == Phase.IDLE || phase == Phase.SAVING) return@Runnable
             val stuckPhase = phase
             log("TIMEOUT waiting for C506 in state $stuckPhase")
-            cancel()
+            cancel(sendAbort = true)
             onError("Transfer timed out ($stuckPhase)")
         }
         timeoutRunnable = r
@@ -76,7 +79,8 @@ class C506FitDownloader(
         nodeAddress = nodeAddr
         currentFileType = fileType
         listCallback = onResult
-        accumulatedFiles.clear()
+        listFramesByIndex.clear()
+        transferGen++
         phase = Phase.AWAIT_LIST
         armTimeout()
         val pkt = SrapProtocol.buildReadFileList(nodeAddr, fileType)
@@ -101,6 +105,7 @@ class C506FitDownloader(
         expectedCrc = 0
         chunks = emptyArray()
         receivedCount = 0
+        transferGen++
         phase = Phase.AWAIT_INFO
         armTimeout()
 
@@ -114,14 +119,16 @@ class C506FitDownloader(
         }
     }
 
-    fun cancel() {
+    fun cancel(sendAbort: Boolean = true) {
         clearTimeout()
-        if (phase == Phase.RECEIVING || phase == Phase.AWAIT_INFO) {
+        transferGen++
+        if (sendAbort && (phase == Phase.RECEIVING || phase == Phase.AWAIT_INFO)) {
             sendControl(SrapProtocol.buildFileDoneAck(nodeAddress, 0x20))
             sendControl(SrapProtocol.buildSyncEnd(nodeAddress))
         }
         phase = Phase.IDLE
         listCallback = null
+        listFramesByIndex.clear()
         chunks = emptyArray()
     }
 
@@ -141,22 +148,24 @@ class C506FitDownloader(
         val frame = SrapProtocol.parseFileListFrame(data) ?: return false
         // Ignore passive device-initiated notifications (0xF4) during active list read
         if (frame.functionCode == SrapProtocol.FN_NOTIFY) return false
-        if (frame.frameIndex == 1) accumulatedFiles.clear()
-        accumulatedFiles.addAll(frame.fileNames)
+        if (frame.fileType != (currentFileType.toInt() and 0xFF)) return false
+        listFramesByIndex[frame.frameIndex] = frame.fileNames
         log("FILE_LIST frame ${frame.frameIndex}/${frame.totalFrames}: ${frame.fileNames}")
-        if (frame.totalFiles == 0 && frame.totalFrames == 1 && frame.frameIndex == 1) {
+        if (frame.totalFiles == 0 && frame.totalFrames <= 1) {
             clearTimeout()
             val cb = listCallback
             listCallback = null
+            listFramesByIndex.clear()
             phase = Phase.IDLE
             cb?.invoke(emptyList())
             return true
         }
-        if (frame.frameIndex >= frame.totalFrames) {
+        if (frame.totalFrames > 0 && listFramesByIndex.size >= frame.totalFrames) {
             clearTimeout()
-            val result = accumulatedFiles.toList()
+            val result = listFramesByIndex.entries.sortedBy { it.key }.flatMap { it.value }
             val cb = listCallback
             listCallback = null
+            listFramesByIndex.clear()
             phase = Phase.IDLE
             cb?.invoke(result)
         } else {
@@ -193,9 +202,14 @@ class C506FitDownloader(
     private fun handleFilePacket(data: ByteArray): Boolean {
         if (phase != Phase.RECEIVING) return false
         val pkt = SrapProtocol.parseFilePacket(data) ?: return false
-        armTimeout()
         val idx0 = pkt.index - 1 // 1-based on wire
-        if (idx0 in chunks.indices && chunks[idx0] == null) {
+        if (idx0 !in chunks.indices) return false
+        if (pkt.payload.size != pkt.dataLength) {
+            log("Ignoring truncated FIT packet idx=${pkt.index}: got ${pkt.payload.size}/${pkt.dataLength}B")
+            return true
+        }
+        armTimeout()
+        if (chunks[idx0] == null) {
             chunks[idx0] = pkt.payload
             receivedCount++
         }
@@ -226,9 +240,9 @@ class C506FitDownloader(
         val crc = expectedCrc
         val node = nodeAddress
         chunks = emptyArray()
-        phase = Phase.IDLE
 
         if (missing > 0) {
+            phase = Phase.IDLE
             sendControl(SrapProtocol.buildFileDoneAck(node, 0x01))
             sendControl(SrapProtocol.buildSyncEnd(node))
             onError("Incomplete download: missing $missing / $expectedPackages packets")
@@ -236,6 +250,7 @@ class C506FitDownloader(
         }
 
         if (expectedLen > 0 && bytes.size.toLong() != expectedLen) {
+            phase = Phase.IDLE
             sendControl(SrapProtocol.buildFileDoneAck(node, 0x01))
             sendControl(SrapProtocol.buildSyncEnd(node))
             onError("Size mismatch: got ${bytes.size} bytes, expected $expectedLen")
@@ -244,6 +259,7 @@ class C506FitDownloader(
 
         val fitCheck = verifyFitCrc16(bytes)
         if (!fitCheck.valid) {
+            phase = Phase.IDLE
             sendControl(SrapProtocol.buildFileDoneAck(node, 0x01))
             sendControl(SrapProtocol.buildSyncEnd(node))
             onError("FIT CRC check failed: ${fitCheck.reason}")
@@ -267,16 +283,22 @@ class C506FitDownloader(
         sendControl(SrapProtocol.buildSyncEnd(node))
 
         val safeName = normalizeFitName(key)
+        val saveGen = transferGen
+        phase = Phase.SAVING
 
         ioExecutor.execute {
             try {
                 val (savedPath, savedUri) = saveFitToDownloads(safeName, bytes)
                 mainHandler.post {
+                    if (saveGen != transferGen) return@post
+                    phase = Phase.IDLE
                     log("FIT saved (CRC OK): $savedPath (${bytes.size} bytes; expected=$expectedLen, $srapNote)")
                     onSaved(savedPath, savedUri, bytes.size)
                 }
             } catch (e: Exception) {
                 mainHandler.post {
+                    if (saveGen != transferGen) return@post
+                    phase = Phase.IDLE
                     onError("Failed to save FIT file '$safeName': ${e.message}")
                 }
             }
@@ -285,22 +307,36 @@ class C506FitDownloader(
 
     private fun saveFitToDownloads(fileName: String, bytes: ByteArray): Pair<String, android.net.Uri?> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                 put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
                 put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/C506Bridge")
+                put(MediaStore.Downloads.IS_PENDING, 1)
             }
-            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("MediaStore insert returned null")
-            context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                ?: throw IllegalStateException("Failed to open output stream")
+            try {
+                resolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: throw IllegalStateException("Failed to open output stream")
+                val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+            } catch (e: Exception) {
+                try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                throw e
+            }
             "Downloads/C506Bridge/$fileName" to uri
         } else {
             val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "C506Bridge")
             dir.mkdirs()
             val file = File(dir, fileName)
             FileOutputStream(file).use { it.write(bytes) }
-            file.absolutePath to android.net.Uri.fromFile(file)
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+            file.absolutePath to uri
         }
     }
 
@@ -351,7 +387,17 @@ class C506FitDownloader(
                 }
             } else {
                 val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "C506Bridge")
-                dir.listFiles()?.forEach { map[it.name] = android.net.Uri.fromFile(it) }
+                dir.listFiles()?.forEach { file ->
+                    try {
+                        val uri = androidx.core.content.FileProvider.getUriForFile(
+                            context,
+                            "${context.packageName}.fileprovider",
+                            file
+                        )
+                        map[file.name] = uri
+                    } catch (_: Exception) {
+                    }
+                }
             }
             return map
         }

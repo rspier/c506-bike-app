@@ -21,19 +21,41 @@ class C506AgnssUploader(
 ) {
     private enum class Phase { IDLE, AWAIT_START, AWAIT_INFO, SENDING_CHUNKS, AWAIT_WINDOW_ACK, AWAIT_COMPLETE }
 
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var timeoutRunnable: Runnable? = null
+
     private var phase = Phase.IDLE
     private var nodeAddress: Byte = 0
     private var negotiatedMtu: Int = 23
     private var fileName: String = ""
     private var fileBytes: ByteArray = ByteArray(0)
-    private var chunkSize: Int = 15
+    private var chunkSize: Int = 12
     private var totalPackages: Int = 0
     private var nextIndex1Based: Int = 1
     private var responseAskType: Int = 0
     private var windowSize: Int = 0
     private var sentInBatch: Int = 0
+    private var lastProgressEmitMs: Long = 0L
 
     val isBusy: Boolean get() = phase != Phase.IDLE
+
+    private fun armTimeout() {
+        clearTimeout()
+        val r = Runnable {
+            if (phase == Phase.IDLE) return@Runnable
+            val stuckPhase = phase
+            log("AGNSS timeout waiting for C506 in state $stuckPhase")
+            cancel()
+            onError("AGNSS upload timed out ($stuckPhase)")
+        }
+        timeoutRunnable = r
+        mainHandler.postDelayed(r, UPLOAD_TIMEOUT_MS)
+    }
+
+    private fun clearTimeout() {
+        timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        timeoutRunnable = null
+    }
 
     fun startUpload(nodeAddr: Byte, fallbackMtu: Int, name: String, bytes: ByteArray) {
         if (phase != Phase.IDLE) {
@@ -48,7 +70,9 @@ class C506AgnssUploader(
         negotiatedMtu = fallbackMtu
         fileName = name.ifBlank { "${System.currentTimeMillis()}__agnss.bin" }
         fileBytes = bytes
+        lastProgressEmitMs = 0L
         phase = Phase.AWAIT_START
+        armTimeout()
 
         val startCmd = SrapProtocol.buildTransformControl(
             nodeAddress = nodeAddr,
@@ -63,6 +87,7 @@ class C506AgnssUploader(
     }
 
     fun cancel() {
+        clearTimeout()
         phase = Phase.IDLE
         fileBytes = ByteArray(0)
     }
@@ -87,16 +112,26 @@ class C506AgnssUploader(
                 if (devMtu >= 23) negotiatedMtu = devMtu
                 log("AGNSS TransformStart resp: ready=$readyStatus devMtu=$devMtu usingMtu=$negotiatedMtu")
                 if (readyStatus != 0) {
+                    clearTimeout()
                     phase = Phase.IDLE
                     fileBytes = ByteArray(0)
                     onError("Device not ready for upload (readyStatus=$readyStatus)")
                     return true
                 }
             }
-            chunkSize = (negotiatedMtu - 8).coerceAtLeast(15)
+            // Reserve 3 bytes for BLE ATT header + 8 bytes for SRAP PAGE_COMMON_FILE header
+            chunkSize = (negotiatedMtu - 3 - 8).coerceAtLeast(12)
             totalPackages = (fileBytes.size + chunkSize - 1) / chunkSize
-            val crc = crc16CcittFalse(fileBytes)
+            if (totalPackages > 0xFFFF) {
+                clearTimeout()
+                phase = Phase.IDLE
+                fileBytes = ByteArray(0)
+                onError("AGNSS file too large ($totalPackages packets exceeds 16-bit limit)")
+                return true
+            }
+            val crc = C506FitDownloader.crc16CcittFalse(fileBytes)
             phase = Phase.AWAIT_INFO
+            armTimeout()
             val infoCmd = SrapProtocol.buildWriteFileInfo(
                 nodeAddress = nodeAddress,
                 fileType = SrapProtocol.FILE_TYPE_OFFLINE_AGNSS,
@@ -110,8 +145,16 @@ class C506AgnssUploader(
             return true
         }
         if (phase == Phase.AWAIT_COMPLETE) {
+            clearTimeout()
             phase = Phase.IDLE
             fileBytes = ByteArray(0)
+            if (data.size >= 6) {
+                val status = data[5].toInt() and 0xFF
+                if (status != 0) {
+                    onError("AGNSS TransformComplete rejected (status=$status)")
+                    return true
+                }
+            }
             log("AGNSS upload complete!")
             onComplete()
             return true
@@ -123,6 +166,7 @@ class C506AgnssUploader(
         if (phase != Phase.AWAIT_INFO) return false
         val info = SrapProtocol.parseFileInfoResponse(data) ?: return false
         if (info.errorCode != 0) {
+            clearTimeout()
             phase = Phase.IDLE
             fileBytes = ByteArray(0)
             onError("AGNSS FileInfo rejected (errorCode=${info.errorCode})")
@@ -136,6 +180,7 @@ class C506AgnssUploader(
         sentInBatch = 0
         log("AGNSS FileInfo OK: askType=$responseAskType window=$windowSize resumeOffset=$resumeByteOffset startIdx=$nextIndex1Based")
         phase = Phase.SENDING_CHUNKS
+        armTimeout()
         sendNextChunks()
         return true
     }
@@ -145,12 +190,14 @@ class C506AgnssUploader(
         if (data.size >= 9) {
             val err = data[8].toInt() and 0xFF
             if (err != 0) {
+                clearTimeout()
                 phase = Phase.IDLE
                 fileBytes = ByteArray(0)
                 onError("AGNSS packet error from device (code=$err)")
                 return true
             }
         }
+        armTimeout()
         if (nextIndex1Based > totalPackages) {
             sendComplete()
         } else {
@@ -171,15 +218,20 @@ class C506AgnssUploader(
             sendBulk(pkt)
             nextIndex1Based++
             sentInBatch++
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            if (idx == 1 || idx == totalPackages || (nowMs - lastProgressEmitMs) >= 100L) {
+                lastProgressEmitMs = nowMs
+                onProgress(idx, totalPackages)
+            }
             if (idx % 10 == 0 || idx == totalPackages) {
                 log("AGNSS TX: $idx / $totalPackages packets")
-                onProgress(idx, totalPackages)
             }
             val needAck = (responseAskType == 1) ||
                 (windowSize > 0 && sentInBatch >= windowSize) ||
                 (idx == totalPackages)
             if (needAck) {
                 phase = Phase.AWAIT_WINDOW_ACK
+                armTimeout()
                 return
             }
         }
@@ -190,6 +242,7 @@ class C506AgnssUploader(
 
     private fun sendComplete() {
         phase = Phase.AWAIT_COMPLETE
+        armTimeout()
         val completeCmd = SrapProtocol.buildTransformControl(
             nodeAddress = nodeAddress,
             control = SrapProtocol.TRANSFORM_COMPLETE,
@@ -202,18 +255,7 @@ class C506AgnssUploader(
         sendControl(completeCmd)
     }
 
-    /**
-     * Standard CRC-16/CCITT-FALSE placeholder (poly=0x1021, init=0xFFFF).
-     * OnelapFit delegates to native libcrc.so (`CRC.calCrc`).
-     */
-    private fun crc16CcittFalse(data: ByteArray): Int {
-        var crc = 0xFFFF
-        for (b in data) {
-            crc = crc xor ((b.toInt() and 0xFF) shl 8)
-            for (i in 0 until 8) {
-                crc = if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x1021) and 0xFFFF else (crc shl 1) and 0xFFFF
-            }
-        }
-        return crc and 0xFFFF
+    companion object {
+        private const val UPLOAD_TIMEOUT_MS = 10_000L
     }
 }
