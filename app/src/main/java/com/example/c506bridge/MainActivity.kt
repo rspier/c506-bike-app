@@ -6,6 +6,7 @@ import android.bluetooth.BluetoothDevice
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -26,6 +27,7 @@ import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.progressindicator.LinearProgressIndicator
 
 class MainActivity : AppCompatActivity(), C506BleManager.Listener {
 
@@ -38,9 +40,16 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     private lateinit var tvStatusDetail: TextView
     private lateinit var btnConnectToggle: MaterialButton
     private lateinit var switchForward: MaterialSwitch
+    private lateinit var switchAutoSyncTime: MaterialSwitch
+    private lateinit var layoutTransferProgress: View
+    private lateinit var tvTransferStatus: TextView
+    private lateinit var progressTransfer: LinearProgressIndicator
+    private lateinit var btnShareRide: MaterialButton
     private lateinit var cardDebugLog: MaterialCardView
     private lateinit var tvLog: TextView
     private lateinit var scrollLog: ScrollView
+    private var lastSavedRideUri: Uri? = null
+    private var lastSavedRideName: String? = null
 
     private val foundDevices = mutableListOf<BluetoothDevice>()
     private val foundLabels = mutableListOf<String>()
@@ -95,6 +104,11 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         tvStatusDetail = findViewById(R.id.tvStatusDetail)
         btnConnectToggle = findViewById(R.id.btnConnectToggle)
         switchForward = findViewById(R.id.switchForward)
+        switchAutoSyncTime = findViewById(R.id.switchAutoSyncTime)
+        layoutTransferProgress = findViewById(R.id.layoutTransferProgress)
+        tvTransferStatus = findViewById(R.id.tvTransferStatus)
+        progressTransfer = findViewById(R.id.progressTransfer)
+        btnShareRide = findViewById(R.id.btnShareRide)
         cardDebugLog = findViewById(R.id.cardDebugLog)
         tvLog = findViewById(R.id.tvLog)
         scrollLog = findViewById(R.id.scrollLog)
@@ -124,6 +138,12 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
 
         switchForward.setOnCheckedChangeListener { _, isChecked ->
             C506BleManager.setForwardingEnabled(this, isChecked)
+        }
+        switchAutoSyncTime.setOnCheckedChangeListener { _, isChecked ->
+            C506BleManager.setAutoSyncTimeEnabled(this, isChecked)
+        }
+        btnShareRide.setOnClickListener {
+            shareLastRide()
         }
 
         btnBlePerms.setOnClickListener { requestBlePermissions() }
@@ -171,17 +191,32 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
                     Toast.makeText(this, "No rides found on C506", Toast.LENGTH_SHORT).show()
                     return@requestRideList
                 }
+                val localNames = C506FitDownloader.listDownloadedFileNames(this)
+                val newFiles = files.filter { key ->
+                    !localNames.contains(C506FitDownloader.normalizeFitName(key))
+                }
+                val labels = files.map { key ->
+                    val saved = localNames.contains(C506FitDownloader.normalizeFitName(key))
+                    if (saved) "$key  (saved)" else key
+                }.toTypedArray()
+
                 rideListDialog?.dismiss()
-                rideListDialog = AlertDialog.Builder(this)
-                    .setTitle("Download Ride (.fit)")
-                    .setItems(files.toTypedArray()) { _, which ->
+                val builder = AlertDialog.Builder(this)
+                    .setTitle("Download Rides (.fit)")
+                    .setItems(labels) { _, which ->
                         val name = files[which]
                         Toast.makeText(this, "Downloading $name...", Toast.LENGTH_SHORT).show()
                         C506BleManager.downloadRide(name, SrapProtocol.FILE_TYPE_FIT)
                     }
                     .setNegativeButton("Close", null)
                     .setOnDismissListener { rideListDialog = null }
-                    .show()
+                if (newFiles.isNotEmpty()) {
+                    builder.setNeutralButton("Download New (${newFiles.size})") { _, _ ->
+                        Toast.makeText(this, "Downloading ${newFiles.size} new ride(s)...", Toast.LENGTH_SHORT).show()
+                        C506BleManager.downloadRideQueue(newFiles, SrapProtocol.FILE_TYPE_FIT)
+                    }
+                }
+                rideListDialog = builder.show()
             }
             if (!started) {
                 Toast.makeText(this, "Connect to your C506 first", Toast.LENGTH_SHORT).show()
@@ -277,6 +312,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     override fun onStart() {
         super.onStart()
         switchForward.isChecked = C506BleManager.isForwardingEnabled(this)
+        switchAutoSyncTime.isChecked = C506BleManager.isAutoSyncTimeEnabled(this)
         refreshSetupCard()
         tvLog.text = ""
         C506BleManager.addListener(this)
@@ -350,6 +386,56 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         }
         if (cardDebugLog.visibility == View.VISIBLE) {
             scrollLog.post { scrollLog.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    override fun onTransferProgress(label: String, current: Int, total: Int) {
+        layoutTransferProgress.visibility = View.VISIBLE
+        btnShareRide.visibility = View.GONE
+        tvTransferStatus.text = if (total > 0) "$label ($current/$total)" else label
+        progressTransfer.visibility = View.VISIBLE
+        if (total > 1) {
+            progressTransfer.isIndeterminate = false
+            progressTransfer.max = total
+            progressTransfer.setProgressCompat(current.coerceIn(0, total), true)
+        } else {
+            progressTransfer.isIndeterminate = true
+        }
+    }
+
+    override fun onTransferComplete(label: String, savedUri: Uri?, savedName: String?) {
+        layoutTransferProgress.visibility = View.VISIBLE
+        progressTransfer.visibility = View.GONE
+        tvTransferStatus.text = label
+        if (savedUri != null) {
+            lastSavedRideUri = savedUri
+            lastSavedRideName = savedName
+            btnShareRide.text = if (!savedName.isNullOrBlank()) "Share $savedName" else "Share Ride (.fit)"
+            btnShareRide.visibility = View.VISIBLE
+        }
+        Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onTransferError(error: String) {
+        layoutTransferProgress.visibility = View.VISIBLE
+        progressTransfer.visibility = View.GONE
+        btnShareRide.visibility = View.GONE
+        tvTransferStatus.text = "Transfer failed: $error"
+        Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+    }
+
+    private fun shareLastRide() {
+        val uri = lastSavedRideUri ?: return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/octet-stream"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, lastSavedRideName ?: "Ride.fit")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivity(Intent.createChooser(shareIntent, "Share Ride (.fit)"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "No app available to share: ${e.message}", Toast.LENGTH_SHORT).show()
         }
     }
 
