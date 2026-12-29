@@ -33,3 +33,4 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - Verify exact CRC-16 parameters against a captured transfer (or `libcrc.so`).
 - Add a foreground service notification for reliable background forwarding on Android 12+.
 - Add local file picker for uploading Allystar AGNSS ephemeris (`fileType=8`) over `CC06`.
+- See [docs/agnss_future_work.md](docs/agnss_future_work.md) for notes on alternate AGNSS data sources and the feasibility of an independent Allystar binary converter.
