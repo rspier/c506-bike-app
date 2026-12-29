@@ -12,20 +12,21 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
  * Offline BLE GATT client for the Magene C506 (SRAP over CC05 / CC06).
- * Deliberately performs zero network I/O and writes no notifications to disk.
+ * Deliberately performs zero network I/O and writes no notification contents to disk or logs.
  *
- * All mutable queue/listener state is serialized onto [mainHandler].
+ * All mutable state and GATT callback handling are serialized onto [mainHandler].
  */
-@SuppressLint("MissingPermission")
 object C506BleManager {
 
     enum class ConnState { DISCONNECTED, SCANNING, CONNECTING, HANDSHAKING, READY }
@@ -35,8 +36,15 @@ object C506BleManager {
         fun onLogLine(line: String)
         fun onDeviceFound(device: BluetoothDevice, name: String, rssi: Int)
         fun onTransferProgress(label: String, current: Int, total: Int) {}
-        fun onTransferComplete(label: String, savedUri: android.net.Uri?, savedName: String?) {}
-        fun onTransferError(error: String) {}
+        fun onTransferComplete(label: String, savedUri: Uri?, savedName: String?, isReplay: Boolean = false) {}
+        fun onTransferError(error: String, isReplay: Boolean = false) {}
+    }
+
+    private sealed class TransferState {
+        object Idle : TransferState()
+        data class Progress(val label: String, val current: Int, val total: Int) : TransferState()
+        data class Complete(val label: String, val uri: Uri?, val fileName: String?) : TransferState()
+        data class Error(val error: String) : TransferState()
     }
 
     private const val PREFS_NAME = "c506_bridge_prefs"
@@ -48,6 +56,7 @@ object C506BleManager {
     private const val MAX_LOG_LINES = 200
     private const val SCAN_TIMEOUT_MS = 12_000L
     private const val MTU_TIMEOUT_MS = 3_000L
+    private const val HANDSHAKE_TIMEOUT_MS = 6_000L
     private const val GATT_OP_TIMEOUT_MS = 4_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -58,19 +67,36 @@ object C506BleManager {
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
     private var gattQueueBusy = false
+    private var currentOpId = 0L
     private var gattOpTimeoutRunnable: Runnable? = null
     private var scanTimeoutRunnable: Runnable? = null
     private var mtuTimeoutRunnable: Runnable? = null
+    private var handshakeTimeoutRunnable: Runnable? = null
     private var servicesDiscoveryStarted = false
 
-    private var bluetoothGatt: BluetoothGatt? = null
-    private var cc05: BluetoothGattCharacteristic? = null
-    private var cc06: BluetoothGattCharacteristic? = null
-    private var cc07: BluetoothGattCharacteristic? = null
+    @Volatile private var bluetoothGatt: BluetoothGatt? = null
+    @Volatile private var cc05: BluetoothGattCharacteristic? = null
+    @Volatile private var cc06: BluetoothGattCharacteristic? = null
     private var activeScanCallback: ScanCallback? = null
     private var appContext: Context? = null
     private var fitDownloader: C506FitDownloader? = null
     private var agnssUploader: C506AgnssUploader? = null
+
+    private val pendingRideQueue = ArrayDeque<String>()
+    private var pendingRideType: Byte = SrapProtocol.FILE_TYPE_FIT
+    private var batchTotal: Int = 1
+    private var batchCurrent: Int = 1
+
+    // In-memory prefs cache (avoids repeated disk/SharedPreferences reads on notification hot paths)
+    private val prefsLock = Any()
+    @Volatile private var prefsLoaded = false
+    @Volatile private var cachedForwardEnabled = true
+    @Volatile private var cachedAutoSyncTime = true
+    @Volatile private var cachedLastAddress: String? = null
+    @Volatile private var cachedMutedApps: Set<String> = emptySet()
+    @Volatile private var cachedSeenApps: Set<String> = emptySet()
+
+    @Volatile private var lastTransferState: TransferState = TransferState.Idle
 
     @Volatile var state: ConnState = ConnState.DISCONNECTED
         private set
@@ -82,67 +108,121 @@ object C506BleManager {
         private set
 
     fun init(context: Context) {
+        val ctx = context.applicationContext
         if (appContext == null) {
-            appContext = context.applicationContext
+            appContext = ctx
+        }
+        ensurePrefsLoaded(ctx)
+    }
+
+    private fun ensurePrefsLoaded(context: Context) {
+        if (prefsLoaded) return
+        synchronized(prefsLock) {
+            if (prefsLoaded) return
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            cachedForwardEnabled = prefs.getBoolean(KEY_FORWARD_ENABLED, true)
+            cachedAutoSyncTime = prefs.getBoolean(KEY_AUTO_SYNC_TIME, true)
+            cachedLastAddress = prefs.getString(KEY_LAST_ADDRESS, null)
+            cachedMutedApps = prefs.getStringSet(KEY_MUTED_APPS, emptySet())?.toSet() ?: emptySet()
+            cachedSeenApps = prefs.getStringSet(KEY_SEEN_APPS, emptySet())?.toSet() ?: emptySet()
+            prefsLoaded = true
         }
     }
 
-    fun isForwardingEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_FORWARD_ENABLED, true)
+    fun isForwardingEnabled(context: Context): Boolean {
+        ensurePrefsLoaded(context)
+        return cachedForwardEnabled
+    }
 
     fun setForwardingEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_FORWARD_ENABLED, enabled).apply()
+        synchronized(prefsLock) {
+            ensurePrefsLoaded(context)
+            if (cachedForwardEnabled == enabled) return
+            cachedForwardEnabled = enabled
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_FORWARD_ENABLED, enabled).apply()
+        }
         log("Notification forwarding ${if (enabled) "enabled" else "paused"}")
     }
 
-    fun getLastAddress(context: Context): String? =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_LAST_ADDRESS, null)
+    fun isAutoSyncTimeEnabled(context: Context): Boolean {
+        ensurePrefsLoaded(context)
+        return cachedAutoSyncTime
+    }
 
-    fun getMutedApps(context: Context): Set<String> =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getStringSet(KEY_MUTED_APPS, emptySet())
-            ?.toSet() ?: emptySet()
+    fun setAutoSyncTimeEnabled(context: Context, enabled: Boolean) {
+        synchronized(prefsLock) {
+            ensurePrefsLoaded(context)
+            if (cachedAutoSyncTime == enabled) return
+            cachedAutoSyncTime = enabled
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_AUTO_SYNC_TIME, enabled).apply()
+        }
+        log("Auto-sync time on connect ${if (enabled) "enabled" else "disabled"}")
+    }
 
-    fun isAppMuted(context: Context, packageName: String): Boolean =
-        getMutedApps(context).contains(packageName)
+    fun getLastAddress(context: Context): String? {
+        ensurePrefsLoaded(context)
+        return cachedLastAddress
+    }
+
+    fun getMutedApps(context: Context): Set<String> {
+        ensurePrefsLoaded(context)
+        return cachedMutedApps
+    }
+
+    fun isAppMuted(context: Context, packageName: String): Boolean {
+        ensurePrefsLoaded(context)
+        return cachedMutedApps.contains(packageName)
+    }
 
     fun setAppMuted(context: Context, packageName: String, muted: Boolean) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val updated = prefs.getStringSet(KEY_MUTED_APPS, emptySet())?.toMutableSet() ?: mutableSetOf()
-        if (muted) updated.add(packageName) else updated.remove(packageName)
-        prefs.edit().putStringSet(KEY_MUTED_APPS, updated).apply()
+        synchronized(prefsLock) {
+            ensurePrefsLoaded(context)
+            val current = cachedMutedApps
+            if ((muted && current.contains(packageName)) || (!muted && !current.contains(packageName))) return
+            val updated = current.toMutableSet()
+            if (muted) updated.add(packageName) else updated.remove(packageName)
+            cachedMutedApps = updated
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putStringSet(KEY_MUTED_APPS, updated).apply()
+        }
     }
 
     fun recordSeenApp(context: Context, packageName: String) {
         if (packageName.isBlank()) return
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val current = prefs.getStringSet(KEY_SEEN_APPS, emptySet()) ?: emptySet()
-        if (!current.contains(packageName)) {
-            val updated = current.toMutableSet()
+        ensurePrefsLoaded(context)
+        if (cachedSeenApps.contains(packageName)) return
+        synchronized(prefsLock) {
+            if (cachedSeenApps.contains(packageName)) return
+            val updated = cachedSeenApps.toMutableSet()
             updated.add(packageName)
-            prefs.edit().putStringSet(KEY_SEEN_APPS, updated).apply()
+            cachedSeenApps = updated
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putStringSet(KEY_SEEN_APPS, updated).apply()
         }
     }
 
-    fun getSeenApps(context: Context): Set<String> =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getStringSet(KEY_SEEN_APPS, emptySet())
-            ?.toSet() ?: emptySet()
+    fun getSeenApps(context: Context): Set<String> {
+        ensurePrefsLoaded(context)
+        return cachedSeenApps
+    }
 
-    fun addListener(listener: Listener) {
+    fun addListener(listener: Listener, replayState: Boolean = true) {
         val action = Runnable {
             listeners.add(listener)
-            listener.onStateChanged(state, statusDetail)
-            when (val ts = lastTransferState) {
-                is TransferState.Progress -> listener.onTransferProgress(ts.label, ts.current, ts.total)
-                is TransferState.Complete -> listener.onTransferComplete(ts.label, ts.uri, ts.fileName)
-                is TransferState.Error -> listener.onTransferError(ts.error)
-                TransferState.Idle -> Unit
+            if (replayState) {
+                listener.onStateChanged(state, statusDetail)
+                when (val ts = lastTransferState) {
+                    is TransferState.Progress -> listener.onTransferProgress(ts.label, ts.current, ts.total)
+                    is TransferState.Complete -> listener.onTransferComplete(ts.label, ts.uri, ts.fileName, isReplay = true)
+                    is TransferState.Error -> listener.onTransferError(ts.error, isReplay = true)
+                    TransferState.Idle -> Unit
+                }
             }
-            logHistory.forEach { listener.onLogLine(it) }
+            if (logHistory.isNotEmpty()) {
+                listener.onLogLine(logHistory.joinToString("\n"))
+            }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
     }
@@ -174,15 +254,22 @@ object C506BleManager {
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun startScan(context: Context) {
         init(context)
         val ctx = appContext ?: return
         stopScan()
 
         val bm = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        val scanner = bm.adapter?.bluetoothLeScanner
+        val adapter = bm.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            log("ERROR: Bluetooth is turned off")
+            updateState(ConnState.DISCONNECTED, "Bluetooth is off")
+            return
+        }
+        val scanner = adapter.bluetoothLeScanner
         if (scanner == null) {
-            log("ERROR: Bluetooth LE scanner unavailable (is Bluetooth on?)")
+            log("ERROR: Bluetooth LE scanner unavailable")
             updateState(ConnState.DISCONNECTED, "Bluetooth unavailable")
             return
         }
@@ -191,17 +278,28 @@ object C506BleManager {
         val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val dev = result.device ?: return
+                val addr = dev.address ?: return
+                if (seen.contains(addr)) return
                 val name = try {
                     dev.name ?: result.scanRecord?.deviceName ?: "Unknown"
                 } catch (_: SecurityException) {
                     result.scanRecord?.deviceName ?: "Unknown"
                 }
-                val uuids = result.scanRecord?.serviceUuids?.map { it.uuid } ?: emptyList()
-                val matchesMagene = uuids.contains(SrapProtocol.SERVICE_UUID) ||
+                val serviceUuids = result.scanRecord?.serviceUuids
+                var hasMageneUuid = false
+                if (serviceUuids != null) {
+                    for (pu in serviceUuids) {
+                        if (pu.uuid == SrapProtocol.SERVICE_UUID) {
+                            hasMageneUuid = true
+                            break
+                        }
+                    }
+                }
+                val matchesMagene = hasMageneUuid ||
                     name.contains("C506", ignoreCase = true) ||
                     name.contains("Magene", ignoreCase = true)
-                if (matchesMagene && seen.add(dev.address)) {
-                    log("Found: $name (${dev.address}) RSSI=${result.rssi}")
+                if (matchesMagene && seen.add(addr)) {
+                    log("Found: $name ($addr) RSSI=${result.rssi}")
                     mainHandler.post {
                         listeners.forEach { it.onDeviceFound(dev, name, result.rssi) }
                     }
@@ -209,8 +307,13 @@ object C506BleManager {
             }
 
             override fun onScanFailed(errorCode: Int) {
-                log("Scan failed with errorCode=$errorCode")
-                updateState(ConnState.DISCONNECTED, "Scan failed ($errorCode)")
+                mainHandler.post {
+                    scanTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                    scanTimeoutRunnable = null
+                    activeScanCallback = null
+                    log("Scan failed with errorCode=$errorCode")
+                    updateState(ConnState.DISCONNECTED, "Scan failed ($errorCode)")
+                }
             }
         }
 
@@ -226,9 +329,6 @@ object C506BleManager {
             val timeout = Runnable {
                 if (activeScanCallback === cb) {
                     stopScan()
-                    if (state == ConnState.SCANNING) {
-                        updateState(ConnState.DISCONNECTED, "Scan finished")
-                    }
                 }
             }
             scanTimeoutRunnable = timeout
@@ -240,29 +340,50 @@ object C506BleManager {
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun stopScan() {
         scanTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         scanTimeoutRunnable = null
-        val cb = activeScanCallback ?: return
+        val cb = activeScanCallback
         activeScanCallback = null
-        val ctx = appContext ?: return
-        try {
-            val bm = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-            bm.adapter?.bluetoothLeScanner?.stopScan(cb)
-            log("Scan stopped")
-        } catch (e: SecurityException) {
-            log("stopScan SecurityException: ${e.message}")
+        if (cb != null) {
+            val ctx = appContext
+            if (ctx != null) {
+                try {
+                    val bm = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+                    bm.adapter?.bluetoothLeScanner?.stopScan(cb)
+                    log("Scan stopped")
+                } catch (e: SecurityException) {
+                    log("stopScan SecurityException: ${e.message}")
+                }
+            }
+        }
+        if (state == ConnState.SCANNING) {
+            updateState(ConnState.DISCONNECTED, "Not connected")
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun connect(context: Context, device: BluetoothDevice, autoConnect: Boolean = false) {
         init(context)
         val ctx = appContext ?: return
         stopScan()
         mainHandler.post {
+            val bm = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+            if (bm.adapter?.isEnabled != true) {
+                log("Cannot connect: Bluetooth is off")
+                updateState(ConnState.DISCONNECTED, "Bluetooth is off")
+                return@post
+            }
+
             disconnectImmediate()
-            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit().putString(KEY_LAST_ADDRESS, device.address).apply()
+            if (cachedLastAddress != device.address) {
+                synchronized(prefsLock) {
+                    cachedLastAddress = device.address
+                    ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit().putString(KEY_LAST_ADDRESS, device.address).apply()
+                }
+            }
 
             try {
                 val label = device.name ?: device.address
@@ -270,7 +391,13 @@ object C506BleManager {
                 updateState(ConnState.CONNECTING, "Connecting to $label$modeNote...")
                 log("Connecting to $label (${device.address})$modeNote")
                 servicesDiscoveryStarted = false
-                bluetoothGatt = device.connectGatt(ctx, autoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
+                val gatt = device.connectGatt(ctx, autoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
+                if (gatt == null) {
+                    log("ERROR: connectGatt returned null")
+                    updateState(ConnState.DISCONNECTED, "Connection failed")
+                } else {
+                    bluetoothGatt = gatt
+                }
             } catch (e: SecurityException) {
                 log("ERROR: Bluetooth connect permission denied (${e.message})")
                 updateState(ConnState.DISCONNECTED, "Permission denied")
@@ -278,13 +405,19 @@ object C506BleManager {
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun reconnectLast(context: Context, autoConnect: Boolean = false): Boolean {
         init(context)
         val ctx = appContext ?: return false
         val addr = getLastAddress(ctx) ?: return false
         return try {
             val bm = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-            val dev = bm.adapter?.getRemoteDevice(addr) ?: return false
+            val adapter = bm.adapter
+            if (adapter == null || !adapter.isEnabled) {
+                updateState(ConnState.DISCONNECTED, "Bluetooth is off")
+                return false
+            }
+            val dev = adapter.getRemoteDevice(addr) ?: return false
             connect(ctx, dev, autoConnect = autoConnect)
             true
         } catch (e: SecurityException) {
@@ -293,16 +426,21 @@ object C506BleManager {
         }
     }
 
+    @SuppressLint("MissingPermission")
     private fun disconnectImmediate() {
-        clearQueueLocked()
-        fitDownloader?.cancel()
+        pendingRideQueue.clear()
+        batchTotal = 1
+        batchCurrent = 1
+        fitDownloader?.cancel(sendAbort = false)
         agnssUploader?.cancel()
+        clearQueueLocked()
         mtuTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         mtuTimeoutRunnable = null
+        handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        handshakeTimeoutRunnable = null
         servicesDiscoveryStarted = false
         cc05 = null
         cc06 = null
-        cc07 = null
         nodeInfo = null
         negotiatedMtu = 23
         val oldGatt = bluetoothGatt
@@ -316,11 +454,12 @@ object C506BleManager {
         }
     }
 
-    fun disconnect() {
-        mainHandler.post {
+    fun disconnect(reason: String = "Disconnected") {
+        val action = Runnable {
             disconnectImmediate()
-            updateState(ConnState.DISCONNECTED, "Disconnected")
+            updateState(ConnState.DISCONNECTED, reason)
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
     }
 
     fun sendNotification(
@@ -340,7 +479,8 @@ object C506BleManager {
             sanitize = sanitize
         )
         enqueueGattOp {
-            log("TX NOTIFY [$origin] (${pkt.size}B): ${SrapProtocol.bytesToHex(pkt)}")
+            // Never log raw notification payload bytes to memory or clipboard
+            log("TX NOTIFY [origin=${SrapProtocol.originLabel(origin)}] (${pkt.size}B)")
             writeCharacteristicNoResp(cc05, pkt)
         }
         return true
@@ -349,9 +489,10 @@ object C506BleManager {
     fun sendPhoneIncoming(caller: String): Boolean {
         val info = nodeInfo
         if (state != ConnState.READY || info == null) return false
-        val pkt = SrapProtocol.buildPhoneIncoming(info.primaryNodeAddress, caller)
+        val pkt = SrapProtocol.buildPhoneIncoming(info.primaryNodeAddress, caller, negotiatedMtu)
         enqueueGattOp {
-            log("TX CALL INCOMING (${pkt.size}B): ${SrapProtocol.bytesToHex(pkt)}")
+            // Never log raw caller ID bytes to memory or clipboard
+            log("TX CALL INCOMING (${pkt.size}B)")
             writeCharacteristicNoResp(cc05, pkt)
         }
         return true
@@ -362,7 +503,7 @@ object C506BleManager {
         if (state != ConnState.READY || info == null) return false
         val pkt = SrapProtocol.buildPhoneHangup(info.primaryNodeAddress)
         enqueueGattOp {
-            log("TX CALL HANGUP (${pkt.size}B): ${SrapProtocol.bytesToHex(pkt)}")
+            log("TX CALL HANGUP (${pkt.size}B)")
             writeCharacteristicNoResp(cc05, pkt)
         }
         return true
@@ -387,39 +528,17 @@ object C506BleManager {
         return true
     }
 
-    private sealed class TransferState {
-        object Idle : TransferState()
-        data class Progress(val label: String, val current: Int, val total: Int) : TransferState()
-        data class Complete(val label: String, val uri: android.net.Uri?, val fileName: String?) : TransferState()
-        data class Error(val error: String) : TransferState()
-    }
-
-    @Volatile private var lastTransferState: TransferState = TransferState.Idle
-    private val pendingRideQueue = ArrayDeque<String>()
-    private var pendingRideType: Byte = SrapProtocol.FILE_TYPE_FIT
-    private var batchTotal: Int = 1
-    private var batchCurrent: Int = 1
-
-    fun isAutoSyncTimeEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_AUTO_SYNC_TIME, true)
-
-    fun setAutoSyncTimeEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_AUTO_SYNC_TIME, enabled).apply()
-        log("Auto-sync time on connect ${if (enabled) "enabled" else "disabled"}")
-    }
-
+    @SuppressLint("MissingPermission")
     private fun setHighSpeedTransfer(enabled: Boolean) {
         val gatt = bluetoothGatt ?: return
         try {
             val priority = if (enabled) {
                 BluetoothGatt.CONNECTION_PRIORITY_HIGH
             } else {
-                BluetoothGatt.CONNECTION_PRIORITY_BALANCED
+                BluetoothGatt.CONNECTION_PRIORITY_LOW_POWER
             }
             val ok = gatt.requestConnectionPriority(priority)
-            log("BLE priority -> ${if (enabled) "HIGH" else "BALANCED"} (ok=$ok)")
+            log("BLE priority -> ${if (enabled) "HIGH" else "LOW_POWER"} (ok=$ok)")
             if (enabled) {
                 gatt.setPreferredPhy(
                     BluetoothDevice.PHY_LE_2M_MASK,
@@ -437,14 +556,14 @@ object C506BleManager {
         mainHandler.post { listeners.forEach { it.onTransferProgress(label, current, total) } }
     }
 
-    private fun notifyComplete(label: String, uri: android.net.Uri?, fileName: String?) {
+    private fun notifyComplete(label: String, uri: Uri?, fileName: String?) {
         lastTransferState = TransferState.Complete(label, uri, fileName)
-        mainHandler.post { listeners.forEach { it.onTransferComplete(label, uri, fileName) } }
+        mainHandler.post { listeners.forEach { it.onTransferComplete(label, uri, fileName, isReplay = false) } }
     }
 
     private fun notifyError(error: String) {
         lastTransferState = TransferState.Error(error)
-        mainHandler.post { listeners.forEach { it.onTransferError(error) } }
+        mainHandler.post { listeners.forEach { it.onTransferError(error, isReplay = false) } }
     }
 
     private fun formatBatchLabel(baseLabel: String): String =
@@ -462,7 +581,7 @@ object C506BleManager {
             onProgress = { label, cur, total -> notifyProgress(formatBatchLabel(label), cur, total) },
             onSaved = { path, uri, size ->
                 log("DOWNLOAD COMPLETE: $path ($size bytes)")
-                val fileName = java.io.File(path).name
+                val fileName = File(path).name
                 val next = pendingRideQueue.removeFirstOrNull()
                 if (next != null && state == ConnState.READY) {
                     val info = nodeInfo
@@ -503,8 +622,8 @@ object C506BleManager {
             log("Cannot list rides: not ready")
             return false
         }
-        if (agnssUploader?.isBusy == true) {
-            log("Cannot list rides: AGNSS upload in progress")
+        if (agnssUploader?.isBusy == true || fitDownloader?.isBusy == true) {
+            log("Cannot list rides: transfer already in progress")
             return false
         }
         val dl = ensureFitDownloader() ?: return false
@@ -529,6 +648,7 @@ object C506BleManager {
             log("Cannot download rides: transfer already in progress")
             return false
         }
+        val dl = ensureFitDownloader() ?: return false
         pendingRideQueue.clear()
         pendingRideQueue.addAll(fileNames.drop(1))
         pendingRideType = fileType
@@ -537,7 +657,6 @@ object C506BleManager {
         setHighSpeedTransfer(true)
         val first = fileNames.first()
         notifyProgress(formatBatchLabel("Requesting $first..."), 0, 1)
-        val dl = ensureFitDownloader() ?: return false
         dl.downloadRide(info.primaryNodeAddress, first, fileType)
         return true
     }
@@ -548,8 +667,8 @@ object C506BleManager {
             log("Cannot upload AGNSS: not ready")
             return false
         }
-        if (fitDownloader?.isBusy == true) {
-            log("Cannot upload AGNSS: FIT download in progress")
+        if (fitDownloader?.isBusy == true || agnssUploader?.isBusy == true) {
+            log("Cannot upload AGNSS: transfer already in progress")
             return false
         }
         batchTotal = 1
@@ -581,7 +700,7 @@ object C506BleManager {
         batchTotal = 1
         batchCurrent = 1
         setHighSpeedTransfer(false)
-        fitDownloader?.cancel()
+        fitDownloader?.cancel(sendAbort = true)
         agnssUploader?.cancel()
         log("Transfer cancelled by user")
         notifyError("Cancelled")
@@ -590,6 +709,7 @@ object C506BleManager {
     private fun clearQueueLocked() {
         gattOpTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         gattOpTimeoutRunnable = null
+        currentOpId++
         gattQueue.clear()
         gattQueueBusy = false
     }
@@ -605,6 +725,7 @@ object C506BleManager {
         if (gattQueueBusy) return
         val next = gattQueue.removeFirstOrNull() ?: return
         gattQueueBusy = true
+        val opId = ++currentOpId
         val started = try {
             next()
         } catch (e: Exception) {
@@ -616,9 +737,11 @@ object C506BleManager {
             drainQueueLocked()
         } else {
             val timeout = Runnable {
+                if (currentOpId != opId) return@Runnable
                 log("GATT op timeout — advancing queue")
                 gattOpTimeoutRunnable = null
                 gattQueueBusy = false
+                currentOpId++
                 drainQueueLocked()
             }
             gattOpTimeoutRunnable = timeout
@@ -626,8 +749,9 @@ object C506BleManager {
         }
     }
 
-    private fun completeQueueOp() {
+    private fun completeQueueOp(opIdSnapshot: Long? = null) {
         mainHandler.post {
+            if (opIdSnapshot != null && opIdSnapshot != currentOpId) return@post
             gattOpTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
             gattOpTimeoutRunnable = null
             gattQueueBusy = false
@@ -635,19 +759,18 @@ object C506BleManager {
         }
     }
 
-    private fun writeCharacteristicNoResp(ch: BluetoothGattCharacteristic?, bytes: ByteArray): Boolean {
+    @SuppressLint("MissingPermission")
+    private fun writeCharacteristicNoResp(char: BluetoothGattCharacteristic?, data: ByteArray): Boolean {
         val gatt = bluetoothGatt ?: return false
-        val char = ch ?: return false
+        if (char == null) return false
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val rc = gatt.writeCharacteristic(char, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
-                if (rc != BluetoothGatt.GATT_SUCCESS) log("writeCharacteristic returned rc=$rc")
-                rc == BluetoothGatt.GATT_SUCCESS
+                gatt.writeCharacteristic(char, data, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) ==
+                    android.bluetooth.BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
+                char.value = data
                 char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                @Suppress("DEPRECATION")
-                char.value = bytes
                 @Suppress("DEPRECATION")
                 gatt.writeCharacteristic(char)
             }
@@ -657,24 +780,22 @@ object C506BleManager {
         }
     }
 
-    private fun enableNotify(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+    @SuppressLint("MissingPermission")
+    private fun enableNotify(gatt: BluetoothGatt, char: BluetoothGattCharacteristic) {
         enqueueGattOp {
             if (gatt !== bluetoothGatt) return@enqueueGattOp false
             try {
-                gatt.setCharacteristicNotification(ch, true)
-                val cccd = ch.getDescriptor(SrapProtocol.CCCD_UUID) ?: return@enqueueGattOp false
-                val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    val rc = gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                    if (rc != BluetoothGatt.GATT_SUCCESS) log("writeDescriptor returned rc=$rc")
-                    rc == BluetoothGatt.GATT_SUCCESS
+                gatt.setCharacteristicNotification(char, true)
+                val cccd = char.getDescriptor(SrapProtocol.CCCD_UUID) ?: return@enqueueGattOp false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
+                        android.bluetooth.BluetoothStatusCodes.SUCCESS
                 } else {
                     @Suppress("DEPRECATION")
                     cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                     @Suppress("DEPRECATION")
                     gatt.writeDescriptor(cccd)
                 }
-                log("Enabling notify on ${ch.uuid.toString().substring(4, 8)}: $started")
-                started
             } catch (e: SecurityException) {
                 log("enableNotify SecurityException: ${e.message}")
                 false
@@ -682,14 +803,18 @@ object C506BleManager {
         }
     }
 
+    @SuppressLint("MissingPermission")
     private fun startServiceDiscoveryOnce(gatt: BluetoothGatt) {
         mainHandler.post {
             if (gatt !== bluetoothGatt || servicesDiscoveryStarted) return@post
-            servicesDiscoveryStarted = true
             mtuTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
             mtuTimeoutRunnable = null
+            servicesDiscoveryStarted = true
             try {
-                gatt.discoverServices()
+                if (!gatt.discoverServices()) {
+                    log("discoverServices returned false")
+                    disconnect()
+                }
             } catch (e: SecurityException) {
                 log("discoverServices SecurityException: ${e.message}")
                 disconnect()
@@ -697,52 +822,77 @@ object C506BleManager {
         }
     }
 
+    private fun armHandshakeTimeout(gatt: BluetoothGatt) {
+        handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            handshakeTimeoutRunnable = null
+            if (gatt === bluetoothGatt && state == ConnState.HANDSHAKING) {
+                log("Handshake timed out — disconnecting")
+                disconnect("Handshake timeout")
+            }
+        }
+        handshakeTimeoutRunnable = r
+        mainHandler.postDelayed(r, HANDSHAKE_TIMEOUT_MS)
+    }
+
+    @SuppressLint("MissingPermission")
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (gatt !== bluetoothGatt) {
-                try { gatt.close() } catch (_: SecurityException) {}
-                return
-            }
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                log("Connection state error: status=$status newState=$newState")
-                disconnect()
-                return
-            }
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                log("Connected! Requesting MTU 512...")
-                updateState(ConnState.HANDSHAKING, "Negotiating MTU...")
-                try {
-                    if (!gatt.requestMtu(512)) {
-                        log("requestMtu returned false, discovering services...")
-                        startServiceDiscoveryOnce(gatt)
-                    } else {
-                        val fallback = Runnable {
-                            log("MTU callback timed out, proceeding with MTU=$negotiatedMtu")
-                            startServiceDiscoveryOnce(gatt)
-                        }
-                        mtuTimeoutRunnable = fallback
-                        mainHandler.postDelayed(fallback, MTU_TIMEOUT_MS)
-                    }
-                } catch (e: SecurityException) {
-                    log("requestMtu SecurityException: ${e.message}")
-                    disconnect()
+            mainHandler.post {
+                if (gatt !== bluetoothGatt) {
+                    try { gatt.close() } catch (_: SecurityException) {}
+                    return@post
                 }
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                log("Device disconnected")
-                disconnect()
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    log("Connection state error: status=$status newState=$newState")
+                    disconnectImmediate()
+                    updateState(ConnState.DISCONNECTED, "Connection error ($status)")
+                    return@post
+                }
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    log("Connected! Requesting MTU 512...")
+                    updateState(ConnState.HANDSHAKING, "Negotiating MTU...")
+                    try {
+                        if (!gatt.requestMtu(512)) {
+                            log("requestMtu returned false, discovering services...")
+                            startServiceDiscoveryOnce(gatt)
+                        } else {
+                            val fallback = Runnable {
+                                if (gatt === bluetoothGatt && !servicesDiscoveryStarted) {
+                                    log("MTU callback timed out, proceeding with MTU=$negotiatedMtu")
+                                    startServiceDiscoveryOnce(gatt)
+                                }
+                            }
+                            mtuTimeoutRunnable = fallback
+                            mainHandler.postDelayed(fallback, MTU_TIMEOUT_MS)
+                        }
+                    } catch (e: SecurityException) {
+                        log("requestMtu SecurityException: ${e.message}")
+                        disconnectImmediate()
+                        updateState(ConnState.DISCONNECTED, "Permission denied")
+                    }
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    log("Device disconnected")
+                    disconnectImmediate()
+                    updateState(ConnState.DISCONNECTED, "Disconnected")
+                }
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            if (gatt !== bluetoothGatt) return
-            negotiatedMtu = if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23
-            log("MTU changed: mtu=$negotiatedMtu (status=$status). Discovering services...")
-            startServiceDiscoveryOnce(gatt)
+            mainHandler.post {
+                if (gatt !== bluetoothGatt) return@post
+                negotiatedMtu = if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23
+                log("MTU changed: mtu=$negotiatedMtu (status=$status). Discovering services...")
+                startServiceDiscoveryOnce(gatt)
+            }
         }
 
         override fun onPhyUpdate(gatt: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
-            if (gatt !== bluetoothGatt) return
-            log("BLE PHY updated: tx=${phyLabel(txPhy)} rx=${phyLabel(rxPhy)} (status=$status)")
+            mainHandler.post {
+                if (gatt !== bluetoothGatt) return@post
+                log("BLE PHY updated: tx=${phyLabel(txPhy)} rx=${phyLabel(rxPhy)} (status=$status)")
+            }
         }
 
         private fun phyLabel(phy: Int): String = when (phy) {
@@ -753,41 +903,50 @@ object C506BleManager {
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (gatt !== bluetoothGatt) return
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                log("Service discovery failed: status=$status")
-                disconnect()
-                return
-            }
-            val svc = gatt.getService(SrapProtocol.SERVICE_UUID)
-            if (svc == null) {
-                log("ERROR: Magene service ${SrapProtocol.SERVICE_UUID} not found")
-                disconnect()
-                return
-            }
-            cc05 = svc.getCharacteristic(SrapProtocol.CC05_CONTROL_UUID)
-            cc06 = svc.getCharacteristic(SrapProtocol.CC06_BULK_UUID)
-            cc07 = svc.getCharacteristic(SrapProtocol.CC07_RELAY_UUID)
-            log("Found CC05=${cc05 != null} CC06=${cc06 != null} CC07=${cc07 != null}")
+            mainHandler.post {
+                if (gatt !== bluetoothGatt) return@post
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    log("Service discovery failed: status=$status")
+                    disconnectImmediate()
+                    updateState(ConnState.DISCONNECTED, "Service discovery failed")
+                    return@post
+                }
+                val svc = gatt.getService(SrapProtocol.SERVICE_UUID)
+                if (svc == null) {
+                    log("ERROR: Magene service ${SrapProtocol.SERVICE_UUID} not found")
+                    disconnectImmediate()
+                    updateState(ConnState.DISCONNECTED, "Magene service not found")
+                    return@post
+                }
+                cc05 = svc.getCharacteristic(SrapProtocol.CC05_CONTROL_UUID)
+                cc06 = svc.getCharacteristic(SrapProtocol.CC06_BULK_UUID)
+                log("Found CC05=${cc05 != null} CC06=${cc06 != null}")
 
-            if (cc05 == null) {
-                log("ERROR: CC05 characteristic missing (is this an older non-SRAP model?)")
-                disconnect()
-                return
-            }
-            enableNotify(gatt, cc05!!)
-            cc06?.let { enableNotify(gatt, it) }
-            enqueueGattOp {
-                val req = SrapProtocol.buildReadNodeBasicInfo(0)
-                log("TX HANDSHAKE: ${SrapProtocol.bytesToHex(req)}")
-                writeCharacteristicNoResp(cc05, req)
+                if (cc05 == null) {
+                    log("ERROR: CC05 characteristic missing (is this an older non-SRAP model?)")
+                    disconnectImmediate()
+                    updateState(ConnState.DISCONNECTED, "Unsupported device")
+                    return@post
+                }
+                enableNotify(gatt, cc05!!)
+                cc06?.let { enableNotify(gatt, it) }
+                armHandshakeTimeout(gatt)
+                enqueueGattOp {
+                    if (gatt !== bluetoothGatt) return@enqueueGattOp false
+                    val req = SrapProtocol.buildReadNodeBasicInfo(0)
+                    log("TX HANDSHAKE: ${SrapProtocol.bytesToHex(req)}")
+                    writeCharacteristicNoResp(cc05, req)
+                }
             }
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            if (gatt !== bluetoothGatt) return
-            log("Descriptor write ${descriptor.characteristic.uuid.toString().substring(4, 8)} status=$status")
-            completeQueueOp()
+            val opId = currentOpId
+            mainHandler.post {
+                if (gatt !== bluetoothGatt) return@post
+                log("Descriptor write ${descriptor.characteristic.uuid.toString().substring(4, 8)} status=$status")
+                completeQueueOp(opId)
+            }
         }
 
         override fun onCharacteristicWrite(
@@ -795,11 +954,24 @@ object C506BleManager {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            if (gatt !== bluetoothGatt) return
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                log("Characteristic write ${characteristic.uuid.toString().substring(4, 8)} status=$status")
+            val opId = currentOpId
+            mainHandler.post {
+                if (gatt !== bluetoothGatt) return@post
+                completeQueueOp(opId)
             }
-            completeQueueOp()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                @Suppress("DEPRECATION")
+                val copy = characteristic.value?.copyOf() ?: return
+                val uuid = characteristic.uuid
+                mainHandler.post {
+                    if (gatt !== bluetoothGatt) return@post
+                    handleIncomingPacket(uuid, copy)
+                }
+            }
         }
 
         override fun onCharacteristicChanged(
@@ -807,59 +979,45 @@ object C506BleManager {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            if (gatt !== bluetoothGatt) return
-            val shortUuid = characteristic.uuid.toString().substring(4, 8)
             val copy = value.copyOf()
+            val uuid = characteristic.uuid
             mainHandler.post {
-                if (gatt === bluetoothGatt) handleIncoming(shortUuid, copy)
+                if (gatt !== bluetoothGatt) return@post
+                handleIncomingPacket(uuid, copy)
             }
         }
+    }
 
-        @Deprecated("Deprecated in API 33")
-        override fun onCharacteristicChanged(
-            gatt: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic
-        ) {
-            if (gatt !== bluetoothGatt) return
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                @Suppress("DEPRECATION")
-                val value = characteristic.value?.copyOf() ?: return
-                val shortUuid = characteristic.uuid.toString().substring(4, 8)
-                mainHandler.post {
-                    if (gatt === bluetoothGatt) handleIncoming(shortUuid, value)
-                }
-            }
+    private fun handleIncomingPacket(uuid: java.util.UUID, data: ByteArray) {
+        val shortUuid = uuid.toString().substring(4, 8).uppercase(Locale.US)
+        val isBulk = data.size >= 4 && data[2] == SrapProtocol.RES_SYSTEM && data[3] == SrapProtocol.PAGE_COMMON_FILE
+        if (!isBulk && listeners.size > 1) {
+            log("RX $shortUuid (${data.size}B): ${SrapProtocol.bytesToHex(data)}")
         }
-
-        private fun handleIncoming(shortUuid: String, data: ByteArray) {
-            val isBulkData = data.size >= 4 &&
-                data[2] == SrapProtocol.RES_SYSTEM &&
-                data[3] == SrapProtocol.PAGE_COMMON_FILE
-            if (!isBulkData) {
-                log("RX [$shortUuid] (${data.size}B): ${SrapProtocol.bytesToHex(data)}")
-            }
-            if (fitDownloader?.handlePacket(data) == true) {
-                return
-            }
-            if (agnssUploader?.handlePacket(data) == true) {
-                return
-            }
-            SrapProtocol.parseNodeBasicInfo(data)?.let { info ->
-                nodeInfo = info
-                log("HANDSHAKE OK: nodeAddr=0x%02X nodeId=%d fw=%s mtu=%d".format(
-                    info.primaryNodeAddress, info.nodeId, info.firmwareVersion, negotiatedMtu
-                ))
-                updateState(
-                    ConnState.READY,
-                    "Connected • addr=0x%02X • FW %s • MTU %d".format(
-                        info.primaryNodeAddress, info.firmwareVersion, negotiatedMtu
-                    )
+        if (fitDownloader?.handlePacket(data) == true) {
+            return
+        }
+        if (agnssUploader?.handlePacket(data) == true) {
+            return
+        }
+        SrapProtocol.parseNodeBasicInfo(data)?.let { info ->
+            handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            handshakeTimeoutRunnable = null
+            nodeInfo = info
+            log("HANDSHAKE OK: nodeAddr=0x%02X nodeId=%d fw=%s mtu=%d".format(
+                Locale.US, info.primaryNodeAddress, info.nodeId, info.firmwareVersion, negotiatedMtu
+            ))
+            updateState(
+                ConnState.READY,
+                "Connected • addr=0x%02X • FW %s • MTU %d".format(
+                    Locale.US, info.primaryNodeAddress, info.firmwareVersion, negotiatedMtu
                 )
-                if (appContext?.let { isAutoSyncTimeEnabled(it) } == true) {
-                    log("Auto-syncing time after connect")
-                    syncTime()
-                }
-                return
+            )
+            // Use low-power connection interval while idle relaying notifications
+            setHighSpeedTransfer(false)
+            if (appContext?.let { isAutoSyncTimeEnabled(it) } == true) {
+                log("Auto-syncing time after connect")
+                syncTime()
             }
         }
     }
