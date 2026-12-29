@@ -127,6 +127,19 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
         // Handled by MainActivity
     }
 
+    override fun onTransferProgress(label: String, current: Int, total: Int) {
+        val text = if (total > 1) "$label ($current/$total)" else label
+        updateNotification(text)
+    }
+
+    override fun onTransferComplete(label: String, savedUri: android.net.Uri?, savedName: String?) {
+        updateNotification(label)
+    }
+
+    override fun onTransferError(error: String) {
+        updateNotification("Transfer error: $error")
+    }
+
     private fun scheduleReconnect() {
         if (reconnectRunnable != null) return
         val delay = BACKOFF_MS[reconnectAttempt.coerceAtMost(BACKOFF_MS.lastIndex)]

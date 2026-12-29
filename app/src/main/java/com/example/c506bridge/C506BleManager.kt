@@ -136,6 +136,12 @@ object C506BleManager {
         val action = Runnable {
             listeners.add(listener)
             listener.onStateChanged(state, statusDetail)
+            when (val ts = lastTransferState) {
+                is TransferState.Progress -> listener.onTransferProgress(ts.label, ts.current, ts.total)
+                is TransferState.Complete -> listener.onTransferComplete(ts.label, ts.uri, ts.fileName)
+                is TransferState.Error -> listener.onTransferError(ts.error)
+                TransferState.Idle -> Unit
+            }
             logHistory.forEach { listener.onLogLine(it) }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
@@ -380,8 +386,18 @@ object C506BleManager {
         return true
     }
 
+    private sealed class TransferState {
+        object Idle : TransferState()
+        data class Progress(val label: String, val current: Int, val total: Int) : TransferState()
+        data class Complete(val label: String, val uri: android.net.Uri?, val fileName: String?) : TransferState()
+        data class Error(val error: String) : TransferState()
+    }
+
+    @Volatile private var lastTransferState: TransferState = TransferState.Idle
     private val pendingRideQueue = ArrayDeque<String>()
     private var pendingRideType: Byte = SrapProtocol.FILE_TYPE_FIT
+    private var batchTotal: Int = 1
+    private var batchCurrent: Int = 1
 
     fun isAutoSyncTimeEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -393,17 +409,45 @@ object C506BleManager {
         log("Auto-sync time on connect ${if (enabled) "enabled" else "disabled"}")
     }
 
+    private fun setHighSpeedTransfer(enabled: Boolean) {
+        val gatt = bluetoothGatt ?: return
+        try {
+            val priority = if (enabled) {
+                BluetoothGatt.CONNECTION_PRIORITY_HIGH
+            } else {
+                BluetoothGatt.CONNECTION_PRIORITY_BALANCED
+            }
+            val ok = gatt.requestConnectionPriority(priority)
+            log("BLE priority -> ${if (enabled) "HIGH" else "BALANCED"} (ok=$ok)")
+            if (enabled) {
+                gatt.setPreferredPhy(
+                    BluetoothDevice.PHY_LE_2M_MASK,
+                    BluetoothDevice.PHY_LE_2M_MASK,
+                    BluetoothDevice.PHY_OPTION_NO_PREFERRED
+                )
+            }
+        } catch (e: SecurityException) {
+            log("BLE speed tuning skipped: ${e.message}")
+        }
+    }
+
     private fun notifyProgress(label: String, current: Int, total: Int) {
+        lastTransferState = TransferState.Progress(label, current, total)
         mainHandler.post { listeners.forEach { it.onTransferProgress(label, current, total) } }
     }
 
     private fun notifyComplete(label: String, uri: android.net.Uri?, fileName: String?) {
+        lastTransferState = TransferState.Complete(label, uri, fileName)
         mainHandler.post { listeners.forEach { it.onTransferComplete(label, uri, fileName) } }
     }
 
     private fun notifyError(error: String) {
+        lastTransferState = TransferState.Error(error)
         mainHandler.post { listeners.forEach { it.onTransferError(error) } }
     }
+
+    private fun formatBatchLabel(baseLabel: String): String =
+        if (batchTotal > 1) "Ride $batchCurrent/$batchTotal • $baseLabel" else baseLabel
 
     private fun ensureFitDownloader(): C506FitDownloader? {
         val ctx = appContext ?: return null
@@ -414,7 +458,7 @@ object C506BleManager {
                 enqueueGattOp { writeCharacteristicNoResp(cc05, pkt) }
                 true
             },
-            onProgress = { label, cur, total -> notifyProgress(label, cur, total) },
+            onProgress = { label, cur, total -> notifyProgress(formatBatchLabel(label), cur, total) },
             onSaved = { path, uri, size ->
                 log("DOWNLOAD COMPLETE: $path ($size bytes)")
                 val fileName = java.io.File(path).name
@@ -422,15 +466,27 @@ object C506BleManager {
                 if (next != null && state == ConnState.READY) {
                     val info = nodeInfo
                     if (info != null) {
-                        notifyProgress("Saved $fileName • next: $next", 0, 1)
+                        batchCurrent++
+                        notifyProgress(formatBatchLabel("Downloading $next"), 0, 1)
                         ensureFitDownloader()?.downloadRide(info.primaryNodeAddress, next, pendingRideType)
                         return@C506FitDownloader
                     }
                 }
-                notifyComplete("Saved $fileName (${size / 1024} KB)", uri, fileName)
+                val doneLabel = if (batchTotal > 1) {
+                    "Downloaded $batchTotal rides (last: $fileName)"
+                } else {
+                    "Saved $fileName (${size / 1024} KB)"
+                }
+                batchTotal = 1
+                batchCurrent = 1
+                setHighSpeedTransfer(false)
+                notifyComplete(doneLabel, uri, fileName)
             },
             onError = { err ->
                 pendingRideQueue.clear()
+                batchTotal = 1
+                batchCurrent = 1
+                setHighSpeedTransfer(false)
                 log("DOWNLOAD ERROR: $err")
                 notifyError(err)
             }
@@ -458,23 +514,8 @@ object C506BleManager {
         return true
     }
 
-    fun downloadRide(fileName: String, fileType: Byte = SrapProtocol.FILE_TYPE_FIT): Boolean {
-        val info = nodeInfo
-        if (state != ConnState.READY || info == null) {
-            log("Cannot download ride: not ready")
-            return false
-        }
-        if (agnssUploader?.isBusy == true) {
-            log("Cannot download ride: AGNSS upload in progress")
-            return false
-        }
-        pendingRideQueue.clear()
-        pendingRideType = fileType
-        notifyProgress("Requesting $fileName...", 0, 1)
-        val dl = ensureFitDownloader() ?: return false
-        dl.downloadRide(info.primaryNodeAddress, fileName, fileType)
-        return true
-    }
+    fun downloadRide(fileName: String, fileType: Byte = SrapProtocol.FILE_TYPE_FIT): Boolean =
+        downloadRideQueue(listOf(fileName), fileType)
 
     fun downloadRideQueue(fileNames: List<String>, fileType: Byte = SrapProtocol.FILE_TYPE_FIT): Boolean {
         if (fileNames.isEmpty()) return false
@@ -490,8 +531,11 @@ object C506BleManager {
         pendingRideQueue.clear()
         pendingRideQueue.addAll(fileNames.drop(1))
         pendingRideType = fileType
+        batchTotal = fileNames.size
+        batchCurrent = 1
+        setHighSpeedTransfer(true)
         val first = fileNames.first()
-        notifyProgress("Downloading $first (1/${fileNames.size})", 0, 1)
+        notifyProgress(formatBatchLabel("Requesting $first..."), 0, 1)
         val dl = ensureFitDownloader() ?: return false
         dl.downloadRide(info.primaryNodeAddress, first, fileType)
         return true
@@ -507,6 +551,9 @@ object C506BleManager {
             log("Cannot upload AGNSS: FIT download in progress")
             return false
         }
+        batchTotal = 1
+        batchCurrent = 1
+        setHighSpeedTransfer(true)
         notifyProgress("Starting AGNSS upload...", 0, 1)
         val uploader = agnssUploader ?: C506AgnssUploader(
             log = { log(it) },
@@ -514,10 +561,12 @@ object C506BleManager {
             sendBulk = { pkt -> enqueueGattOp { writeCharacteristicNoResp(cc06 ?: cc05, pkt) } },
             onProgress = { cur, total -> notifyProgress("Uploading AGNSS", cur, total) },
             onComplete = {
+                setHighSpeedTransfer(false)
                 log("AGNSS SYNC COMPLETE")
                 notifyComplete("AGNSS upload complete", null, null)
             },
             onError = { err ->
+                setHighSpeedTransfer(false)
                 log("AGNSS ERROR: $err")
                 notifyError(err)
             }
@@ -528,6 +577,9 @@ object C506BleManager {
 
     fun cancelTransfer() {
         pendingRideQueue.clear()
+        batchTotal = 1
+        batchCurrent = 1
+        setHighSpeedTransfer(false)
         fitDownloader?.cancel()
         agnssUploader?.cancel()
         log("Transfer cancelled by user")
@@ -685,6 +737,18 @@ object C506BleManager {
             negotiatedMtu = if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23
             log("MTU changed: mtu=$negotiatedMtu (status=$status). Discovering services...")
             startServiceDiscoveryOnce(gatt)
+        }
+
+        override fun onPhyUpdate(gatt: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+            if (gatt !== bluetoothGatt) return
+            log("BLE PHY updated: tx=${phyLabel(txPhy)} rx=${phyLabel(rxPhy)} (status=$status)")
+        }
+
+        private fun phyLabel(phy: Int): String = when (phy) {
+            BluetoothDevice.PHY_LE_1M -> "1M"
+            BluetoothDevice.PHY_LE_2M -> "2M"
+            BluetoothDevice.PHY_LE_CODED -> "Coded"
+            else -> "$phy"
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
