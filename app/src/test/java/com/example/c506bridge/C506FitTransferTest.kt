@@ -32,4 +32,51 @@ class C506FitTransferTest {
         assertEquals("ride123.fit", C506FitDownloader.normalizeFitName("ride123"))
         assertEquals("ride123.fit", C506FitDownloader.normalizeFitName("../ride123.fit"))
     }
+
+    private fun buildValidFit(headerSize: Int = 14, dataSize: Int = 8): ByteArray {
+        val total = headerSize + dataSize + 2
+        val bytes = ByteArray(total)
+        bytes[0] = headerSize.toByte()
+        bytes[1] = 0x20 // protocol version
+        bytes[2] = 0x00 // profile version LSB
+        bytes[3] = 0x00 // profile version MSB
+        bytes[4] = dataSize.toByte()
+        bytes[8] = '.'.code.toByte()
+        bytes[9] = 'F'.code.toByte()
+        bytes[10] = 'I'.code.toByte()
+        bytes[11] = 'T'.code.toByte()
+        if (headerSize == 14) {
+            val hCrc = C506FitDownloader.fitCrc16(bytes, 0, 12)
+            bytes[12] = (hCrc and 0xFF).toByte()
+            bytes[13] = ((hCrc ushr 8) and 0xFF).toByte()
+        }
+        for (i in 0 until dataSize) {
+            bytes[headerSize + i] = (i + 1).toByte()
+        }
+        val fCrc = C506FitDownloader.fitCrc16(bytes, 0, total - 2)
+        bytes[total - 2] = (fCrc and 0xFF).toByte()
+        bytes[total - 1] = ((fCrc ushr 8) and 0xFF).toByte()
+        return bytes
+    }
+
+    @Test
+    fun verifyFitCrc16_acceptsValid14And12ByteHeaders() {
+        assertEquals(true, C506FitDownloader.verifyFitCrc16(buildValidFit(14)).valid)
+        assertEquals(true, C506FitDownloader.verifyFitCrc16(buildValidFit(12)).valid)
+    }
+
+    @Test
+    fun verifyFitCrc16_rejectsCorruptBodyHeaderAndMagic() {
+        val badBody = buildValidFit(14)
+        badBody[15] = (badBody[15].toInt() xor 0xFF).toByte()
+        assertEquals(false, C506FitDownloader.verifyFitCrc16(badBody).valid)
+
+        val badHeader = buildValidFit(14)
+        badHeader[12] = (badHeader[12].toInt() xor 0xFF).toByte()
+        assertEquals(false, C506FitDownloader.verifyFitCrc16(badHeader).valid)
+
+        val badMagic = buildValidFit(14)
+        badMagic[8] = 'X'.code.toByte()
+        assertEquals(false, C506FitDownloader.verifyFitCrc16(badMagic).valid)
+    }
 }
