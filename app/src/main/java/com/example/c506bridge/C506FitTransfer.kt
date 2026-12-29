@@ -42,8 +42,27 @@ class C506FitDownloader(
     private var expectedCrc: Int = 0
     private var chunks: Array<ByteArray?> = emptyArray()
     private var receivedCount: Int = 0
+    private var timeoutRunnable: Runnable? = null
 
     val isBusy: Boolean get() = phase != Phase.IDLE
+
+    private fun armTimeout(timeoutMs: Long = TRANSFER_TIMEOUT_MS) {
+        clearTimeout()
+        val r = Runnable {
+            if (phase == Phase.IDLE) return@Runnable
+            val stuckPhase = phase
+            log("TIMEOUT waiting for C506 in state $stuckPhase")
+            cancel()
+            onError("Transfer timed out ($stuckPhase)")
+        }
+        timeoutRunnable = r
+        mainHandler.postDelayed(r, timeoutMs)
+    }
+
+    private fun clearTimeout() {
+        timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        timeoutRunnable = null
+    }
 
     fun listRides(
         nodeAddr: Byte,
@@ -59,9 +78,11 @@ class C506FitDownloader(
         listCallback = onResult
         accumulatedFiles.clear()
         phase = Phase.AWAIT_LIST
+        armTimeout()
         val pkt = SrapProtocol.buildReadFileList(nodeAddr, fileType)
         log("TX FILE_LIST(type=$fileType): ${SrapProtocol.bytesToHex(pkt)}")
         if (!sendControl(pkt)) {
+            clearTimeout()
             phase = Phase.IDLE
             onError("Failed to send FileList request")
         }
@@ -81,17 +102,20 @@ class C506FitDownloader(
         chunks = emptyArray()
         receivedCount = 0
         phase = Phase.AWAIT_INFO
+        armTimeout()
 
         sendControl(SrapProtocol.buildSyncStart(nodeAddr))
         val infoReq = SrapProtocol.buildReadFileInfo(nodeAddr, fileType, fileName.toByteArray(Charsets.UTF_8))
         log("TX FILE_INFO($fileName): ${SrapProtocol.bytesToHex(infoReq)}")
         if (!sendControl(infoReq)) {
+            clearTimeout()
             phase = Phase.IDLE
             onError("Failed to send FileInfo request")
         }
     }
 
     fun cancel() {
+        clearTimeout()
         if (phase == Phase.RECEIVING || phase == Phase.AWAIT_INFO) {
             sendControl(SrapProtocol.buildFileDoneAck(nodeAddress, 0x20))
             sendControl(SrapProtocol.buildSyncEnd(nodeAddress))
@@ -121,6 +145,7 @@ class C506FitDownloader(
         accumulatedFiles.addAll(frame.fileNames)
         log("FILE_LIST frame ${frame.frameIndex}/${frame.totalFrames}: ${frame.fileNames}")
         if (frame.totalFiles == 0 && frame.totalFrames == 1 && frame.frameIndex == 1) {
+            clearTimeout()
             val cb = listCallback
             listCallback = null
             phase = Phase.IDLE
@@ -128,11 +153,14 @@ class C506FitDownloader(
             return true
         }
         if (frame.frameIndex >= frame.totalFrames) {
+            clearTimeout()
             val result = accumulatedFiles.toList()
             val cb = listCallback
             listCallback = null
             phase = Phase.IDLE
             cb?.invoke(result)
+        } else {
+            armTimeout()
         }
         return true
     }
@@ -141,6 +169,7 @@ class C506FitDownloader(
         if (phase != Phase.AWAIT_INFO) return false
         val info = SrapProtocol.parseFileInfoResponse(data) ?: return false
         if (info.errorCode != 0 || info.fileLength <= 0 || info.totalPackages <= 0) {
+            clearTimeout()
             log("FILE_INFO error: err=${info.errorCode} len=${info.fileLength} pkgs=${info.totalPackages}")
             sendControl(SrapProtocol.buildFileDoneAck(nodeAddress, 0x01))
             sendControl(SrapProtocol.buildSyncEnd(nodeAddress))
@@ -154,6 +183,7 @@ class C506FitDownloader(
         chunks = arrayOfNulls(expectedPackages)
         receivedCount = 0
         phase = Phase.RECEIVING
+        armTimeout()
         log("FIT metadata: name=$currentKey len=$expectedLength bytes, pkgs=$expectedPackages, crc=0x%04X".format(expectedCrc))
         return true
     }
@@ -161,6 +191,7 @@ class C506FitDownloader(
     private fun handleFilePacket(data: ByteArray): Boolean {
         if (phase != Phase.RECEIVING) return false
         val pkt = SrapProtocol.parseFilePacket(data) ?: return false
+        armTimeout()
         val idx0 = pkt.index - 1 // 1-based on wire
         if (idx0 in chunks.indices && chunks[idx0] == null) {
             chunks[idx0] = pkt.payload
@@ -177,6 +208,7 @@ class C506FitDownloader(
     }
 
     private fun finishDownload() {
+        clearTimeout()
         val out = ByteArrayOutputStream(expectedLength.toInt().coerceAtLeast(0))
         var missing = 0
         for (c in chunks) {
@@ -239,6 +271,8 @@ class C506FitDownloader(
     }
 
     companion object {
+        private const val TRANSFER_TIMEOUT_MS = 10_000L
+
         fun normalizeFitName(key: String): String {
             val rawName = key.ifBlank { "ride_${System.currentTimeMillis()}.fit" }
                 .let { if (it.endsWith(".fit", ignoreCase = true)) it else "$it.fit" }
