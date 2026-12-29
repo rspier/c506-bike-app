@@ -376,6 +376,31 @@ object C506BleManager {
         return true
     }
 
+    private val pendingRideQueue = ArrayDeque<String>()
+    private var pendingRideType: Byte = SrapProtocol.FILE_TYPE_FIT
+
+    fun isAutoSyncTimeEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_SYNC_TIME, true)
+
+    fun setAutoSyncTimeEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_AUTO_SYNC_TIME, enabled).apply()
+        log("Auto-sync time on connect ${if (enabled) "enabled" else "disabled"}")
+    }
+
+    private fun notifyProgress(label: String, current: Int, total: Int) {
+        mainHandler.post { listeners.forEach { it.onTransferProgress(label, current, total) } }
+    }
+
+    private fun notifyComplete(label: String, uri: android.net.Uri?, fileName: String?) {
+        mainHandler.post { listeners.forEach { it.onTransferComplete(label, uri, fileName) } }
+    }
+
+    private fun notifyError(error: String) {
+        mainHandler.post { listeners.forEach { it.onTransferError(error) } }
+    }
+
     private fun ensureFitDownloader(): C506FitDownloader? {
         val ctx = appContext ?: return null
         return fitDownloader ?: C506FitDownloader(
@@ -385,8 +410,26 @@ object C506BleManager {
                 enqueueGattOp { writeCharacteristicNoResp(cc05, pkt) }
                 true
             },
-            onSaved = { path, size -> log("DOWNLOAD COMPLETE: $path ($size bytes)") },
-            onError = { err -> log("DOWNLOAD ERROR: $err") }
+            onProgress = { label, cur, total -> notifyProgress(label, cur, total) },
+            onSaved = { path, uri, size ->
+                log("DOWNLOAD COMPLETE: $path ($size bytes)")
+                val fileName = java.io.File(path).name
+                val next = pendingRideQueue.removeFirstOrNull()
+                if (next != null && state == ConnState.READY) {
+                    val info = nodeInfo
+                    if (info != null) {
+                        notifyProgress("Saved $fileName • next: $next", 0, 1)
+                        ensureFitDownloader()?.downloadRide(info.primaryNodeAddress, next, pendingRideType)
+                        return@C506FitDownloader
+                    }
+                }
+                notifyComplete("Saved $fileName (${size / 1024} KB)", uri, fileName)
+            },
+            onError = { err ->
+                pendingRideQueue.clear()
+                log("DOWNLOAD ERROR: $err")
+                notifyError(err)
+            }
         ).also { fitDownloader = it }
     }
 
@@ -421,8 +464,32 @@ object C506BleManager {
             log("Cannot download ride: AGNSS upload in progress")
             return false
         }
+        pendingRideQueue.clear()
+        pendingRideType = fileType
+        notifyProgress("Requesting $fileName...", 0, 1)
         val dl = ensureFitDownloader() ?: return false
         dl.downloadRide(info.primaryNodeAddress, fileName, fileType)
+        return true
+    }
+
+    fun downloadRideQueue(fileNames: List<String>, fileType: Byte = SrapProtocol.FILE_TYPE_FIT): Boolean {
+        if (fileNames.isEmpty()) return false
+        val info = nodeInfo
+        if (state != ConnState.READY || info == null) {
+            log("Cannot download rides: not ready")
+            return false
+        }
+        if (agnssUploader?.isBusy == true || fitDownloader?.isBusy == true) {
+            log("Cannot download rides: transfer already in progress")
+            return false
+        }
+        pendingRideQueue.clear()
+        pendingRideQueue.addAll(fileNames.drop(1))
+        pendingRideType = fileType
+        val first = fileNames.first()
+        notifyProgress("Downloading $first (1/${fileNames.size})", 0, 1)
+        val dl = ensureFitDownloader() ?: return false
+        dl.downloadRide(info.primaryNodeAddress, first, fileType)
         return true
     }
 
@@ -436,13 +503,20 @@ object C506BleManager {
             log("Cannot upload AGNSS: FIT download in progress")
             return false
         }
+        notifyProgress("Starting AGNSS upload...", 0, 1)
         val uploader = agnssUploader ?: C506AgnssUploader(
             log = { log(it) },
             sendControl = { pkt -> enqueueGattOp { writeCharacteristicNoResp(cc05, pkt) } },
             sendBulk = { pkt -> enqueueGattOp { writeCharacteristicNoResp(cc06 ?: cc05, pkt) } },
-            onProgress = { _, _ -> },
-            onComplete = { log("AGNSS SYNC COMPLETE") },
-            onError = { err -> log("AGNSS ERROR: $err") }
+            onProgress = { cur, total -> notifyProgress("Uploading AGNSS", cur, total) },
+            onComplete = {
+                log("AGNSS SYNC COMPLETE")
+                notifyComplete("AGNSS upload complete", null, null)
+            },
+            onError = { err ->
+                log("AGNSS ERROR: $err")
+                notifyError(err)
+            }
         ).also { agnssUploader = it }
         uploader.startUpload(info.primaryNodeAddress, negotiatedMtu, fileName, bytes)
         return true
@@ -704,6 +778,10 @@ object C506BleManager {
                         info.primaryNodeAddress, info.firmwareVersion, negotiatedMtu
                     )
                 )
+                if (appContext?.let { isAutoSyncTimeEnabled(it) } == true) {
+                    log("Auto-syncing time after connect")
+                    syncTime()
+                }
                 return
             }
         }

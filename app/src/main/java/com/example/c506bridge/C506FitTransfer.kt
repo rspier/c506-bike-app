@@ -21,7 +21,8 @@ class C506FitDownloader(
     private val context: Context,
     private val log: (String) -> Unit,
     private val sendControl: (ByteArray) -> Boolean,
-    private val onSaved: (String, Int) -> Unit,
+    private val onProgress: (label: String, current: Int, total: Int) -> Unit = { _, _, _ -> },
+    private val onSaved: (path: String, uri: android.net.Uri?, sizeBytes: Int) -> Unit,
     private val onError: (String) -> Unit
 ) {
     private enum class Phase { IDLE, AWAIT_LIST, AWAIT_INFO, RECEIVING }
@@ -168,6 +169,7 @@ class C506FitDownloader(
         if (receivedCount % 10 == 0 || receivedCount == expectedPackages) {
             log("FIT progress: $receivedCount / $expectedPackages packets (last idx=${pkt.index})")
         }
+        onProgress("Downloading $currentKey", receivedCount, expectedPackages)
         if (receivedCount >= expectedPackages) {
             finishDownload()
         }
@@ -198,16 +200,14 @@ class C506FitDownloader(
         sendControl(SrapProtocol.buildFileDoneAck(node, 0x00))
         sendControl(SrapProtocol.buildSyncEnd(node))
 
-        val rawName = key.ifBlank { "ride_${System.currentTimeMillis()}.fit" }
-            .let { if (it.endsWith(".fit", ignoreCase = true)) it else "$it.fit" }
-        val safeName = File(rawName).name
+        val safeName = normalizeFitName(key)
 
         ioExecutor.execute {
             try {
-                val savedPath = saveFitToDownloads(safeName, bytes)
+                val (savedPath, savedUri) = saveFitToDownloads(safeName, bytes)
                 mainHandler.post {
                     log("FIT saved: $savedPath (${bytes.size} bytes; expected=$expectedLen, device CRC=0x%04X)".format(crc))
-                    onSaved(savedPath, bytes.size)
+                    onSaved(savedPath, savedUri, bytes.size)
                 }
             } catch (e: Exception) {
                 mainHandler.post {
@@ -217,7 +217,7 @@ class C506FitDownloader(
         }
     }
 
-    private fun saveFitToDownloads(fileName: String, bytes: ByteArray): String {
+    private fun saveFitToDownloads(fileName: String, bytes: ByteArray): Pair<String, android.net.Uri?> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
@@ -228,13 +228,49 @@ class C506FitDownloader(
                 ?: throw IllegalStateException("MediaStore insert returned null")
             context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
                 ?: throw IllegalStateException("Failed to open output stream")
-            "Downloads/C506Bridge/$fileName"
+            "Downloads/C506Bridge/$fileName" to uri
         } else {
             val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "C506Bridge")
             dir.mkdirs()
             val file = File(dir, fileName)
             FileOutputStream(file).use { it.write(bytes) }
-            file.absolutePath
+            file.absolutePath to android.net.Uri.fromFile(file)
+        }
+    }
+
+    companion object {
+        fun normalizeFitName(key: String): String {
+            val rawName = key.ifBlank { "ride_${System.currentTimeMillis()}.fit" }
+                .let { if (it.endsWith(".fit", ignoreCase = true)) it else "$it.fit" }
+            return File(rawName).name
+        }
+
+        fun listDownloadedFileNames(context: Context): Set<String> {
+            val names = mutableSetOf<String>()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    val projection = arrayOf(MediaStore.Downloads.DISPLAY_NAME)
+                    val selection = "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?"
+                    val args = arrayOf("%C506Bridge%")
+                    context.contentResolver.query(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        projection,
+                        selection,
+                        args,
+                        null
+                    )?.use { cursor ->
+                        val col = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                        while (cursor.moveToNext()) {
+                            if (col >= 0) cursor.getString(col)?.let { names.add(it) }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            } else {
+                val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "C506Bridge")
+                dir.listFiles()?.forEach { names.add(it.name) }
+            }
+            return names
         }
     }
 }
