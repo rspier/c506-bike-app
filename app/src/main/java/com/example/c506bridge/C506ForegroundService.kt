@@ -29,7 +29,8 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
         const val ACTION_STOP = "com.example.c506bridge.ACTION_STOP"
         const val EXTRA_AUTO_CONNECT = "extra_auto_connect"
 
-        private val BACKOFF_MS = longArrayOf(5_000L, 10_000L, 20_000L, 30_000L)
+        private val QUICK_BACKOFF_MS = longArrayOf(5_000L, 15_000L)
+        private const val MAX_RECONNECT_WINDOW_MS = 20L * 60L * 1000L // 20 minutes
 
         fun start(context: Context, autoConnect: Boolean = true) {
             val intent = Intent(context, C506ForegroundService::class.java).apply {
@@ -51,8 +52,10 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
 
     private val handler = Handler(Looper.getMainLooper())
     private var reconnectAttempt = 0
+    private var disconnectedSinceMs = 0L
     private var stoppedByUser = false
     private var reconnectRunnable: Runnable? = null
+    private var giveUpRunnable: Runnable? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -90,7 +93,8 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
 
         val shouldAutoConnect = intent?.getBooleanExtra(EXTRA_AUTO_CONNECT, true) ?: true
         if (shouldAutoConnect && C506BleManager.state == C506BleManager.ConnState.DISCONNECTED) {
-            C506BleManager.reconnectLast(this)
+            C506BleManager.reconnectLast(this, autoConnect = true)
+            armGiveUpTimer()
         }
         return START_STICKY
     }
@@ -108,14 +112,21 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
         when (state) {
             C506BleManager.ConnState.READY -> {
                 reconnectAttempt = 0
+                disconnectedSinceMs = 0L
                 cancelReconnect()
             }
             C506BleManager.ConnState.DISCONNECTED -> {
                 if (!stoppedByUser && C506BleManager.getLastAddress(this) != null) {
+                    if (disconnectedSinceMs == 0L) {
+                        disconnectedSinceMs = android.os.SystemClock.elapsedRealtime()
+                    }
                     scheduleReconnect()
                 }
             }
-            else -> cancelReconnect()
+            else -> {
+                reconnectRunnable?.let { handler.removeCallbacks(it) }
+                reconnectRunnable = null
+            }
         }
     }
 
@@ -140,23 +151,55 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
         updateNotification("Transfer error: $error")
     }
 
-    private fun scheduleReconnect() {
-        if (reconnectRunnable != null) return
-        val delay = BACKOFF_MS[reconnectAttempt.coerceAtMost(BACKOFF_MS.lastIndex)]
-        reconnectAttempt++
+    private fun armGiveUpTimer() {
+        if (giveUpRunnable != null) return
         val r = Runnable {
-            reconnectRunnable = null
-            if (!stoppedByUser && C506BleManager.state == C506BleManager.ConnState.DISCONNECTED) {
-                C506BleManager.reconnectLast(applicationContext)
+            giveUpRunnable = null
+            if (!stoppedByUser && C506BleManager.state != C506BleManager.ConnState.READY) {
+                stoppedByUser = true
+                reconnectRunnable?.let { handler.removeCallbacks(it) }
+                reconnectRunnable = null
+                C506BleManager.disconnect()
+                updateNotification("Disconnected (stopped auto-reconnect after 20m)")
             }
         }
-        reconnectRunnable = r
-        handler.postDelayed(r, delay)
+        giveUpRunnable = r
+        handler.postDelayed(r, MAX_RECONNECT_WINDOW_MS)
+    }
+
+    private fun scheduleReconnect() {
+        if (reconnectRunnable != null) return
+        val elapsed = android.os.SystemClock.elapsedRealtime() - disconnectedSinceMs
+        if (elapsed >= MAX_RECONNECT_WINDOW_MS) {
+            stoppedByUser = true
+            cancelReconnect()
+            updateNotification("Disconnected (stopped auto-reconnect after 20m)")
+            return
+        }
+        armGiveUpTimer()
+        if (reconnectAttempt < QUICK_BACKOFF_MS.size) {
+            val delay = QUICK_BACKOFF_MS[reconnectAttempt]
+            reconnectAttempt++
+            val r = Runnable {
+                reconnectRunnable = null
+                if (!stoppedByUser && C506BleManager.state == C506BleManager.ConnState.DISCONNECTED) {
+                    C506BleManager.reconnectLast(applicationContext, autoConnect = false)
+                }
+            }
+            reconnectRunnable = r
+            handler.postDelayed(r, delay)
+        } else {
+            // Hand off to low-power BLE controller passive auto-reconnect until the 20m cutoff
+            updateNotification("Waiting for C506 (low-power)...")
+            C506BleManager.reconnectLast(applicationContext, autoConnect = true)
+        }
     }
 
     private fun cancelReconnect() {
         reconnectRunnable?.let { handler.removeCallbacks(it) }
         reconnectRunnable = null
+        giveUpRunnable?.let { handler.removeCallbacks(it) }
+        giveUpRunnable = null
     }
 
     private fun createChannel() {

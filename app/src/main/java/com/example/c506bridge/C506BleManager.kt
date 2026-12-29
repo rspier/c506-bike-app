@@ -255,7 +255,7 @@ object C506BleManager {
         }
     }
 
-    fun connect(context: Context, device: BluetoothDevice) {
+    fun connect(context: Context, device: BluetoothDevice, autoConnect: Boolean = false) {
         init(context)
         val ctx = appContext ?: return
         stopScan()
@@ -266,10 +266,11 @@ object C506BleManager {
 
             try {
                 val label = device.name ?: device.address
-                updateState(ConnState.CONNECTING, "Connecting to $label...")
-                log("Connecting to $label (${device.address})")
+                val modeNote = if (autoConnect) " (passive)" else ""
+                updateState(ConnState.CONNECTING, "Connecting to $label$modeNote...")
+                log("Connecting to $label (${device.address})$modeNote")
                 servicesDiscoveryStarted = false
-                bluetoothGatt = device.connectGatt(ctx, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+                bluetoothGatt = device.connectGatt(ctx, autoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
             } catch (e: SecurityException) {
                 log("ERROR: Bluetooth connect permission denied (${e.message})")
                 updateState(ConnState.DISCONNECTED, "Permission denied")
@@ -277,14 +278,14 @@ object C506BleManager {
         }
     }
 
-    fun reconnectLast(context: Context): Boolean {
+    fun reconnectLast(context: Context, autoConnect: Boolean = false): Boolean {
         init(context)
         val ctx = appContext ?: return false
         val addr = getLastAddress(ctx) ?: return false
         return try {
             val bm = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
             val dev = bm.adapter?.getRemoteDevice(addr) ?: return false
-            connect(ctx, dev)
+            connect(ctx, dev, autoConnect = autoConnect)
             true
         } catch (e: SecurityException) {
             log("reconnectLast SecurityException: ${e.message}")
