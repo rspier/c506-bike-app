@@ -64,6 +64,7 @@ object C506BleManager {
     private var activeScanCallback: ScanCallback? = null
     private var appContext: Context? = null
     private var fitDownloader: C506FitDownloader? = null
+    private var agnssUploader: C506AgnssUploader? = null
 
     @Volatile var state: ConnState = ConnState.DISCONNECTED
         private set
@@ -251,6 +252,7 @@ object C506BleManager {
     private fun disconnectImmediate() {
         clearQueueLocked()
         fitDownloader?.cancel()
+        agnssUploader?.cancel()
         mtuTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         mtuTimeoutRunnable = null
         servicesDiscoveryStarted = false
@@ -346,6 +348,28 @@ object C506BleManager {
         }
         val dl = ensureFitDownloader() ?: return false
         dl.downloadRide(info.primaryNodeAddress, fileName, fileType)
+        return true
+    }
+
+    fun uploadAgnss(fileName: String, bytes: ByteArray): Boolean {
+        val info = nodeInfo
+        if (state != ConnState.READY || info == null) {
+            log("Cannot upload AGNSS: not ready")
+            return false
+        }
+        if (fitDownloader?.isBusy == true) {
+            log("Cannot upload AGNSS: FIT download in progress")
+            return false
+        }
+        val uploader = agnssUploader ?: C506AgnssUploader(
+            log = { log(it) },
+            sendControl = { pkt -> enqueueGattOp { writeCharacteristicNoResp(cc05, pkt) } },
+            sendBulk = { pkt -> enqueueGattOp { writeCharacteristicNoResp(cc06 ?: cc05, pkt) } },
+            onProgress = { _, _ -> },
+            onComplete = { log("AGNSS SYNC COMPLETE") },
+            onError = { err -> log("AGNSS ERROR: $err") }
+        ).also { agnssUploader = it }
+        uploader.startUpload(info.primaryNodeAddress, negotiatedMtu, fileName, bytes)
         return true
     }
 
@@ -582,6 +606,9 @@ object C506BleManager {
                 log("RX [$shortUuid] (${data.size}B): ${SrapProtocol.bytesToHex(data)}")
             }
             if (fitDownloader?.handlePacket(data) == true) {
+                return
+            }
+            if (agnssUploader?.handlePacket(data) == true) {
                 return
             }
             SrapProtocol.parseNodeBasicInfo(data)?.let { info ->

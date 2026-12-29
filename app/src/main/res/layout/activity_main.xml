@@ -133,6 +133,14 @@
             android:text="List Rides" />
     </LinearLayout>
 
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnUploadAgnss"
+        style="@style/Widget.Material3.Button.OutlinedButton"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text="Upload AGNSS File (.bin)" />
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

@@ -43,6 +43,24 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         ).show()
     }
 
+    private val agnssPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        uri ?: return@registerForActivityResult
+        try {
+            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@registerForActivityResult
+            val name = "${System.currentTimeMillis()}__agnss.bin"
+            val started = C506BleManager.uploadAgnss(name, bytes)
+            Toast.makeText(
+                this,
+                if (started) "Uploading AGNSS (${bytes.size} B)..." else "Connect to C506 first",
+                Toast.LENGTH_SHORT
+            ).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Failed to read file: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -115,6 +133,13 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
             if (!started) {
                 Toast.makeText(this, "Connect to C506 first", Toast.LENGTH_SHORT).show()
             }
+        }
+        findViewById<MaterialButton>(R.id.btnUploadAgnss).setOnClickListener {
+            if (C506BleManager.state != C506BleManager.ConnState.READY) {
+                Toast.makeText(this, "Connect to C506 first", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            agnssPickerLauncher.launch(arrayOf("*/*"))
         }
         findViewById<MaterialButton>(R.id.btnClearLog).setOnClickListener {
             C506BleManager.clearLog()
