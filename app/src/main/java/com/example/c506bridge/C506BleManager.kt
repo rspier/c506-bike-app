@@ -526,6 +526,14 @@ object C506BleManager {
         return true
     }
 
+    fun cancelTransfer() {
+        pendingRideQueue.clear()
+        fitDownloader?.cancel()
+        agnssUploader?.cancel()
+        log("Transfer cancelled by user")
+        notifyError("Cancelled")
+    }
+
     private fun clearQueueLocked() {
         gattOpTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         gattOpTimeoutRunnable = null

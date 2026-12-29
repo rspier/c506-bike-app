@@ -3,6 +3,8 @@ package com.example.c506bridge
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -10,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.MotionEvent
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.ScrollView
@@ -45,6 +48,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     private lateinit var tvTransferStatus: TextView
     private lateinit var progressTransfer: LinearProgressIndicator
     private lateinit var btnShareRide: MaterialButton
+    private lateinit var btnCancelTransfer: MaterialButton
     private lateinit var cardDebugLog: MaterialCardView
     private lateinit var tvLog: TextView
     private lateinit var scrollLog: ScrollView
@@ -109,9 +113,20 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         tvTransferStatus = findViewById(R.id.tvTransferStatus)
         progressTransfer = findViewById(R.id.progressTransfer)
         btnShareRide = findViewById(R.id.btnShareRide)
+        btnCancelTransfer = findViewById(R.id.btnCancelTransfer)
         cardDebugLog = findViewById(R.id.cardDebugLog)
         tvLog = findViewById(R.id.tvLog)
         scrollLog = findViewById(R.id.scrollLog)
+
+        scrollLog.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            false
+        }
 
         val rootLayout = findViewById<View>(R.id.rootLayout)
         val tvBuildFooter = findViewById<TextView>(R.id.tvBuildFooter)
@@ -144,6 +159,9 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         }
         btnShareRide.setOnClickListener {
             shareLastRide()
+        }
+        btnCancelTransfer.setOnClickListener {
+            C506BleManager.cancelTransfer()
         }
 
         btnBlePerms.setOnClickListener { requestBlePermissions() }
@@ -223,6 +241,12 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
             }
         }
 
+        findViewById<MaterialButton>(R.id.btnCopyLog).setOnClickListener {
+            val text = tvLog.text?.toString().orEmpty()
+            val cm = getSystemService(ClipboardManager::class.java)
+            cm?.setPrimaryClip(ClipData.newPlainText("C506 Debug Log", text))
+            Toast.makeText(this, "Debug log copied", Toast.LENGTH_SHORT).show()
+        }
         findViewById<MaterialButton>(R.id.btnClearLog).setOnClickListener {
             C506BleManager.clearLog()
             tvLog.text = ""
@@ -392,6 +416,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     override fun onTransferProgress(label: String, current: Int, total: Int) {
         layoutTransferProgress.visibility = View.VISIBLE
         btnShareRide.visibility = View.GONE
+        btnCancelTransfer.visibility = View.VISIBLE
         tvTransferStatus.text = if (total > 0) "$label ($current/$total)" else label
         progressTransfer.visibility = View.VISIBLE
         if (total > 1) {
@@ -406,6 +431,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     override fun onTransferComplete(label: String, savedUri: Uri?, savedName: String?) {
         layoutTransferProgress.visibility = View.VISIBLE
         progressTransfer.visibility = View.GONE
+        btnCancelTransfer.visibility = View.GONE
         tvTransferStatus.text = label
         if (savedUri != null) {
             lastSavedRideUri = savedUri
@@ -419,6 +445,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     override fun onTransferError(error: String) {
         layoutTransferProgress.visibility = View.VISIBLE
         progressTransfer.visibility = View.GONE
+        btnCancelTransfer.visibility = View.GONE
         btnShareRide.visibility = View.GONE
         tvTransferStatus.text = "Transfer failed: $error"
         Toast.makeText(this, error, Toast.LENGTH_LONG).show()

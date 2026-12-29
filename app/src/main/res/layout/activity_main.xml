@@ -255,6 +255,15 @@
                             android:layout_marginTop="8dp"
                             android:visibility="gone"
                             android:text="Share Ride (.fit)" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnCancelTransfer"
+                            style="@style/Widget.Material3.Button.TextButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="end"
+                            android:visibility="gone"
+                            android:text="Cancel" />
                     </LinearLayout>
 
                     <LinearLayout
@@ -310,9 +319,16 @@
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:text="Debug BLE / SRAP Log"
+                            android:text="Debug Log"
                             android:textSize="13sp"
                             android:textStyle="bold" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnCopyLog"
+                            style="@style/Widget.Material3.Button.TextButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Copy" />
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/btnClearLog"
@@ -332,9 +348,11 @@
                     <ScrollView
                         android:id="@+id/scrollLog"
                         android:layout_width="match_parent"
-                        android:layout_height="220dp"
+                        android:layout_height="260dp"
                         android:background="#111827"
-                        android:padding="10dp">
+                        android:padding="10dp"
+                        android:scrollbars="vertical"
+                        android:fadeScrollbars="false">
 
                         <TextView
                             android:id="@+id/tvLog"
@@ -342,6 +360,7 @@
                             android:layout_height="wrap_content"
                             android:fontFamily="monospace"
                             android:textColor="#D1FAE5"
+                            android:textIsSelectable="true"
                             android:textSize="11sp"
                             android:text="" />
                     </ScrollView>
