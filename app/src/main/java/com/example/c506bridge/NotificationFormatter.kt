@@ -80,8 +80,12 @@ object NotificationFormatter {
     }
 
     private fun shortSenderTag(name: String): String {
-        val letters = name.trim().filter { it.isLetterOrDigit() }
-        return letters.take(3)
+        val initials = name.trim()
+            .split(Regex("\\s+"))
+            .mapNotNull { word -> word.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar() }
+            .take(3)
+            .joinToString("")
+        return initials
     }
 
     private fun shortAppLabel(label: String): String {
