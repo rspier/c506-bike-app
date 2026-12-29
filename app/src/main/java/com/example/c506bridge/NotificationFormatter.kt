@@ -60,8 +60,8 @@ object NotificationFormatter {
         return Formatted(origin = origin, title = displayTitle, text = bannerText, isCall = isCall)
     }
 
-    private fun buildCompactBannerText(sender: String, body: String): String {
-        // For group MessagingStyle bodies already formatted as "Alice: text", shorten "Alice" to "Ali"
+    internal fun buildCompactBannerText(sender: String, body: String): String {
+        // For group MessagingStyle bodies already formatted as "Alice: text", shorten "Alice" to "A"
         val colonIdx = body.indexOf(':')
         if (colonIdx in 2..24) {
             val inlineSender = body.substring(0, colonIdx).trim()
@@ -79,7 +79,7 @@ object NotificationFormatter {
         }
     }
 
-    private fun shortSenderTag(name: String): String {
+    internal fun shortSenderTag(name: String): String {
         val initials = name.trim()
             .split(Regex("\\s+"))
             .mapNotNull { word -> word.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar() }
