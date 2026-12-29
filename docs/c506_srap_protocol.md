@@ -136,6 +136,8 @@ Payload starting at `byte[4]`:
 | `3 + titleLen` | `1` | `msgLen` (`UINT8`, UTF-8 byte length, truncated to `mtu - 7 - titleLen - 4`) |
 | `4 + titleLen` | `msgLen` | `message` (UTF-8 bytes) |
 
+> **C506 firmware note (hardware-verified):** Origin IDs `> 8` fall back to the same `Other` icon/label. The short popup banner displays the hardcoded origin label (e.g., `OTHER`) instead of `title`, followed by the truncated `message` body — so callers should prepend app/sender info to `message` if they want it visible on the banner.
+
 ### 4.2 Incoming Call (`SRAPWritePhoneIncomingNotificationCommand`)
 Payload starting at `byte[4]`:
 `[0x01, 0x01, numLen (UINT8), callerNameOrNumber (UTF-8 bytes)]`

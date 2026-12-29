@@ -32,19 +32,48 @@ object NotificationFormatter {
 
         if (title.isBlank() && text.isBlank()) return null
 
-        // For apps mapped to the generic "Other" icon, prefix title with app name
-        if (!isCall && origin == SrapProtocol.ORIGIN_OTHER) {
-            val appLabel = getAppLabel(context, pkg)
-            if (appLabel.isNotBlank() && !title.startsWith(appLabel, ignoreCase = true)) {
-                title = if (title.isBlank()) appLabel else "$appLabel: $title"
-            }
+        val baseTitle = SrapProtocol.sanitizeForDevice(title)
+        val cleanText = SrapProtocol.sanitizeForDevice(text)
+        if (baseTitle.isBlank() && cleanText.isBlank()) return null
+
+        val appLabel = if (!isCall && origin == SrapProtocol.ORIGIN_OTHER) {
+            shortAppLabel(getAppLabel(context, pkg))
+        } else {
+            ""
         }
 
-        val cleanTitle = SrapProtocol.sanitizeForDevice(title)
-        val cleanText = SrapProtocol.sanitizeForDevice(text)
-        if (cleanTitle.isBlank() && cleanText.isBlank()) return null
+        // For the expanded notification view (title field)
+        val displayTitle = if (appLabel.isNotBlank() && !baseTitle.startsWith(appLabel, ignoreCase = true)) {
+            if (baseTitle.isBlank()) appLabel else "$appLabel - $baseTitle"
+        } else {
+            baseTitle
+        }
 
-        return Formatted(origin = origin, title = cleanTitle, text = cleanText, isCall = isCall)
+        // The C506's short popup banner displays the hardcoded origin label (e.g. "OTHER")
+        // instead of the title field, so put app/sender right at the start of the message body.
+        val bannerText = if (isCall) {
+            cleanText
+        } else {
+            buildBannerText(displayTitle, cleanText)
+        }
+
+        return Formatted(origin = origin, title = displayTitle, text = bannerText, isCall = isCall)
+    }
+
+    private fun buildBannerText(senderHeader: String, body: String): String {
+        if (senderHeader.isBlank()) return body
+        if (body.isBlank()) return senderHeader
+        if (body.startsWith("$senderHeader:", ignoreCase = true)) return body
+        return "$senderHeader: $body"
+    }
+
+    private fun shortAppLabel(label: String): String {
+        val trimmed = label.trim()
+        return if (trimmed.startsWith("Google ", ignoreCase = true) && trimmed.length > 7) {
+            trimmed.substring(7).trim()
+        } else {
+            trimmed
+        }
     }
 
     private fun extractTitle(extras: Bundle): String {
