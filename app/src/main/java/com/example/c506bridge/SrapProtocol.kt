@@ -301,6 +301,49 @@ object SrapProtocol {
         return buf.array()
     }
 
+    data class FileListFrame(
+        val functionCode: Byte,
+        val fileType: Int,
+        val totalFiles: Int,
+        val totalFrames: Int,
+        val frameIndex: Int, // 1-based
+        val fileNames: List<String>
+    )
+
+    /** Parse PAGE_ID_42_FILE_LIST_GET (0x42) response frame. */
+    fun parseFileListFrame(packet: ByteArray): FileListFrame? {
+        if (packet.size < 9) return null
+        if (packet[2] != RES_SYSTEM || packet[3] != PAGE_FILE_LIST_GET) return null
+        val fn = packet[1]
+        val buf = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN)
+        val fileType = buf.get(4).toInt() and 0xFF
+        val totalFiles = buf.getShort(5).toInt() and 0xFFFF
+        val totalFrames = buf.get(7).toInt() and 0xFF
+        val frameIndex = buf.get(8).toInt() and 0xFF
+
+        val names = mutableListOf<String>()
+        var i = 9
+        while (i < packet.size) {
+            val start = i
+            while (i < packet.size && packet[i] != 0.toByte()) i++
+            if (i > start) {
+                names.add(String(packet, start, i - start, StandardCharsets.UTF_8))
+            }
+            i++ // skip trailing 0x00
+        }
+        return FileListFrame(fn, fileType, totalFiles, totalFrames, frameIndex, names)
+    }
+
+    /** Per-file / window ACK sent on CC05 (func=0xF2, page=0x26, index=0, status: 0=OK, 1=fail, 0x20=cancel). */
+    fun buildFileDoneAck(nodeAddress: Byte, status: Byte = 0): ByteArray {
+        val buf = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(header(nodeAddress, FN_WRITE, RES_SYSTEM, PAGE_COMMON_FILE))
+        buf.putShort(0) // index = 0
+        buf.putShort(1) // data.length = 1
+        buf.put(status)
+        return buf.array()
+    }
+
     fun parseFileInfoResponse(packet: ByteArray): FileInfoResponse? {
         if (packet.size < 19) return null
         if (packet[2] != RES_SYSTEM || packet[3] != PAGE_COMMON_FILE_INFO) return null
@@ -321,7 +364,7 @@ object SrapProtocol {
         if (packet.size < 8) return null
         if (packet[2] != RES_SYSTEM || packet[3] != PAGE_COMMON_FILE) return null
         val buf = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN)
-        val index = buf.getShort(4).toInt() and 0xFFFF
+        val index = buf.getShort(4).toInt() and 0xFFFF // 1-based on wire
         val len = buf.getShort(6).toInt() and 0xFFFF
         val avail = (packet.size - 8).coerceAtMost(len).coerceAtLeast(0)
         val payload = packet.copyOfRange(8, 8 + avail)

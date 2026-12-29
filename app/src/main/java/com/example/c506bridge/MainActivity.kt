@@ -96,7 +96,23 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
             }
         }
         findViewById<MaterialButton>(R.id.btnListRides).setOnClickListener {
-            if (!C506BleManager.requestRideList(SrapProtocol.FILE_TYPE_FIT)) {
+            val started = C506BleManager.requestRideList(SrapProtocol.FILE_TYPE_FIT) { files ->
+                if (isFinishing || isDestroyed) return@requestRideList
+                if (files.isEmpty()) {
+                    Toast.makeText(this, "No FIT rides found on C506", Toast.LENGTH_SHORT).show()
+                    return@requestRideList
+                }
+                AlertDialog.Builder(this)
+                    .setTitle("Download Ride (.fit)")
+                    .setItems(files.toTypedArray()) { _, which ->
+                        val name = files[which]
+                        Toast.makeText(this, "Downloading $name...", Toast.LENGTH_SHORT).show()
+                        C506BleManager.downloadRide(name, SrapProtocol.FILE_TYPE_FIT)
+                    }
+                    .setNegativeButton("Close", null)
+                    .show()
+            }
+            if (!started) {
                 Toast.makeText(this, "Connect to C506 first", Toast.LENGTH_SHORT).show()
             }
         }

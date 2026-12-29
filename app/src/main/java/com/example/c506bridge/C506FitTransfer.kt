@@ -1,0 +1,213 @@
+package com.example.c506bridge
+
+import android.content.ContentValues
+import android.content.Context
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+
+/**
+ * State machine for downloading recorded .fit ride files from the Magene C506
+ * over SRAP (CC05 control + CC06 bulk data).
+ */
+class C506FitDownloader(
+    private val context: Context,
+    private val log: (String) -> Unit,
+    private val sendControl: (ByteArray) -> Boolean,
+    private val onSaved: (String, Int) -> Unit,
+    private val onError: (String) -> Unit
+) {
+    private enum class Phase { IDLE, AWAIT_LIST, AWAIT_INFO, RECEIVING }
+
+    private var phase = Phase.IDLE
+    private var nodeAddress: Byte = 0
+    private var currentFileType: Byte = SrapProtocol.FILE_TYPE_FIT
+    private var currentKey: String = ""
+    private var listCallback: ((List<String>) -> Unit)? = null
+    private val accumulatedFiles = mutableListOf<String>()
+
+    private var expectedLength: Long = 0
+    private var expectedPackages: Int = 0
+    private var expectedCrc: Int = 0
+    private var chunks: Array<ByteArray?> = emptyArray()
+    private var receivedCount: Int = 0
+
+    val isBusy: Boolean get() = phase != Phase.IDLE
+
+    fun listRides(
+        nodeAddr: Byte,
+        fileType: Byte = SrapProtocol.FILE_TYPE_FIT,
+        onResult: (List<String>) -> Unit
+    ) {
+        nodeAddress = nodeAddr
+        currentFileType = fileType
+        listCallback = onResult
+        accumulatedFiles.clear()
+        phase = Phase.AWAIT_LIST
+        val pkt = SrapProtocol.buildReadFileList(nodeAddr, fileType)
+        log("TX FILE_LIST(type=$fileType): ${SrapProtocol.bytesToHex(pkt)}")
+        if (!sendControl(pkt)) {
+            phase = Phase.IDLE
+            onError("Failed to send FileList request")
+        }
+    }
+
+    fun downloadRide(nodeAddr: Byte, fileName: String, fileType: Byte = SrapProtocol.FILE_TYPE_FIT) {
+        if (phase != Phase.IDLE) {
+            onError("Another transfer is already in progress")
+            return
+        }
+        nodeAddress = nodeAddr
+        currentFileType = fileType
+        currentKey = fileName
+        expectedLength = 0
+        expectedPackages = 0
+        expectedCrc = 0
+        chunks = emptyArray()
+        receivedCount = 0
+        phase = Phase.AWAIT_INFO
+
+        sendControl(SrapProtocol.buildSyncStart(nodeAddr))
+        val infoReq = SrapProtocol.buildReadFileInfo(nodeAddr, fileType, fileName.toByteArray(Charsets.UTF_8))
+        log("TX FILE_INFO($fileName): ${SrapProtocol.bytesToHex(infoReq)}")
+        if (!sendControl(infoReq)) {
+            phase = Phase.IDLE
+            onError("Failed to send FileInfo request")
+        }
+    }
+
+    fun cancel() {
+        if (phase == Phase.RECEIVING || phase == Phase.AWAIT_INFO) {
+            sendControl(SrapProtocol.buildFileDoneAck(nodeAddress, 0x20))
+            sendControl(SrapProtocol.buildSyncEnd(nodeAddress))
+        }
+        phase = Phase.IDLE
+        listCallback = null
+        chunks = emptyArray()
+    }
+
+    /** Returns true if this packet was consumed by the downloader. */
+    fun handlePacket(data: ByteArray): Boolean {
+        if (data.size < 4 || data[2] != SrapProtocol.RES_SYSTEM) return false
+        return when (data[3]) {
+            SrapProtocol.PAGE_FILE_LIST_GET -> handleFileListFrame(data)
+            SrapProtocol.PAGE_COMMON_FILE_INFO -> handleFileInfo(data)
+            SrapProtocol.PAGE_COMMON_FILE -> handleFilePacket(data)
+            else -> false
+        }
+    }
+
+    private fun handleFileListFrame(data: ByteArray): Boolean {
+        if (phase != Phase.AWAIT_LIST) return false
+        val frame = SrapProtocol.parseFileListFrame(data) ?: return false
+        // Ignore passive device-initiated notifications (0xF4) during active list read
+        if (frame.functionCode == SrapProtocol.FN_NOTIFY) return false
+        if (frame.frameIndex == 1) accumulatedFiles.clear()
+        accumulatedFiles.addAll(frame.fileNames)
+        log("FILE_LIST frame ${frame.frameIndex}/${frame.totalFrames}: ${frame.fileNames}")
+        if (frame.totalFiles == 0 && frame.totalFrames == 1 && frame.frameIndex == 1) {
+            val cb = listCallback
+            listCallback = null
+            phase = Phase.IDLE
+            cb?.invoke(emptyList())
+            return true
+        }
+        if (frame.frameIndex >= frame.totalFrames) {
+            val result = accumulatedFiles.toList()
+            val cb = listCallback
+            listCallback = null
+            phase = Phase.IDLE
+            cb?.invoke(result)
+        }
+        return true
+    }
+
+    private fun handleFileInfo(data: ByteArray): Boolean {
+        if (phase != Phase.AWAIT_INFO) return false
+        val info = SrapProtocol.parseFileInfoResponse(data) ?: return false
+        if (info.errorCode != 0 || info.fileLength <= 0 || info.totalPackages <= 0) {
+            log("FILE_INFO error: err=${info.errorCode} len=${info.fileLength} pkgs=${info.totalPackages}")
+            sendControl(SrapProtocol.buildFileDoneAck(nodeAddress, 0x01))
+            sendControl(SrapProtocol.buildSyncEnd(nodeAddress))
+            phase = Phase.IDLE
+            onError("FileInfo error (code=${info.errorCode}, len=${info.fileLength}, pkgs=${info.totalPackages})")
+            return true
+        }
+        expectedLength = info.fileLength
+        expectedPackages = info.totalPackages
+        expectedCrc = info.crc
+        chunks = arrayOfNulls(expectedPackages)
+        receivedCount = 0
+        phase = Phase.RECEIVING
+        log("FIT metadata: name=$currentKey len=$expectedLength bytes, pkgs=$expectedPackages, crc=0x%04X".format(expectedCrc))
+        return true
+    }
+
+    private fun handleFilePacket(data: ByteArray): Boolean {
+        if (phase != Phase.RECEIVING) return false
+        val pkt = SrapProtocol.parseFilePacket(data) ?: return false
+        val idx0 = pkt.index - 1 // 1-based on wire
+        if (idx0 in chunks.indices && chunks[idx0] == null) {
+            chunks[idx0] = pkt.payload
+            receivedCount++
+        }
+        if (receivedCount % 10 == 0 || pkt.index == expectedPackages) {
+            log("FIT progress: $receivedCount / $expectedPackages packets (last idx=${pkt.index})")
+        }
+        if (pkt.index >= expectedPackages || receivedCount >= expectedPackages) {
+            finishDownload()
+        }
+        return true
+    }
+
+    private fun finishDownload() {
+        val out = ByteArrayOutputStream(expectedLength.toInt().coerceAtLeast(0))
+        var missing = 0
+        for (c in chunks) {
+            if (c != null) out.write(c) else missing++
+        }
+        val bytes = out.toByteArray()
+        chunks = emptyArray()
+        phase = Phase.IDLE
+
+        if (missing > 0) {
+            sendControl(SrapProtocol.buildFileDoneAck(nodeAddress, 0x01))
+            sendControl(SrapProtocol.buildSyncEnd(nodeAddress))
+            onError("Incomplete download: missing $missing / $expectedPackages packets")
+            return
+        }
+
+        sendControl(SrapProtocol.buildFileDoneAck(nodeAddress, 0x00))
+        sendControl(SrapProtocol.buildSyncEnd(nodeAddress))
+
+        val safeName = currentKey.ifBlank { "ride_${System.currentTimeMillis()}.fit" }
+            .let { if (it.endsWith(".fit", ignoreCase = true)) it else "$it.fit" }
+        val savedPath = saveFitToDownloads(safeName, bytes)
+        log("FIT saved: $savedPath (${bytes.size} bytes; expected=$expectedLength, device CRC=0x%04X)".format(expectedCrc))
+        onSaved(savedPath, bytes.size)
+    }
+
+    private fun saveFitToDownloads(fileName: String, bytes: ByteArray): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/C506Bridge")
+            }
+            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("MediaStore insert returned null")
+            context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                ?: throw IllegalStateException("Failed to open output stream")
+            "Downloads/C506Bridge/$fileName"
+        } else {
+            val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "C506Bridge")
+            dir.mkdirs()
+            val file = File(dir, fileName)
+            FileOutputStream(file).use { it.write(bytes) }
+            file.absolutePath
+        }
+    }
+}

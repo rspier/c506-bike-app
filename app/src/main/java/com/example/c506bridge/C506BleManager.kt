@@ -63,6 +63,7 @@ object C506BleManager {
     private var cc07: BluetoothGattCharacteristic? = null
     private var activeScanCallback: ScanCallback? = null
     private var appContext: Context? = null
+    private var fitDownloader: C506FitDownloader? = null
 
     @Volatile var state: ConnState = ConnState.DISCONNECTED
         private set
@@ -249,6 +250,7 @@ object C506BleManager {
 
     private fun disconnectImmediate() {
         clearQueueLocked()
+        fitDownloader?.cancel()
         mtuTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         mtuTimeoutRunnable = null
         servicesDiscoveryStarted = false
@@ -305,17 +307,45 @@ object C506BleManager {
         return true
     }
 
-    fun requestRideList(fileType: Byte = SrapProtocol.FILE_TYPE_FIT): Boolean {
+    private fun ensureFitDownloader(): C506FitDownloader? {
+        val ctx = appContext ?: return null
+        return fitDownloader ?: C506FitDownloader(
+            context = ctx,
+            log = { log(it) },
+            sendControl = { pkt ->
+                enqueueGattOp { writeCharacteristicNoResp(cc05, pkt) }
+                true
+            },
+            onSaved = { path, size -> log("DOWNLOAD COMPLETE: $path ($size bytes)") },
+            onError = { err -> log("DOWNLOAD ERROR: $err") }
+        ).also { fitDownloader = it }
+    }
+
+    fun requestRideList(
+        fileType: Byte = SrapProtocol.FILE_TYPE_FIT,
+        onResult: ((List<String>) -> Unit)? = null
+    ): Boolean {
         val info = nodeInfo
         if (state != ConnState.READY || info == null) {
             log("Cannot list rides: not ready")
             return false
         }
-        val pkt = SrapProtocol.buildReadFileList(info.primaryNodeAddress, fileType)
-        enqueueGattOp {
-            log("TX FILE_LIST(type=$fileType): ${SrapProtocol.bytesToHex(pkt)}")
-            writeCharacteristicNoResp(cc05, pkt)
+        val dl = ensureFitDownloader() ?: return false
+        dl.listRides(info.primaryNodeAddress, fileType) { files ->
+            log("Found ${files.size} ride file(s): $files")
+            mainHandler.post { onResult?.invoke(files) }
         }
+        return true
+    }
+
+    fun downloadRide(fileName: String, fileType: Byte = SrapProtocol.FILE_TYPE_FIT): Boolean {
+        val info = nodeInfo
+        if (state != ConnState.READY || info == null) {
+            log("Cannot download ride: not ready")
+            return false
+        }
+        val dl = ensureFitDownloader() ?: return false
+        dl.downloadRide(info.primaryNodeAddress, fileName, fileType)
         return true
     }
 
@@ -545,7 +575,15 @@ object C506BleManager {
         }
 
         private fun handleIncoming(shortUuid: String, data: ByteArray) {
-            log("RX [$shortUuid] (${data.size}B): ${SrapProtocol.bytesToHex(data)}")
+            val isBulkData = data.size >= 4 &&
+                data[2] == SrapProtocol.RES_SYSTEM &&
+                data[3] == SrapProtocol.PAGE_COMMON_FILE
+            if (!isBulkData) {
+                log("RX [$shortUuid] (${data.size}B): ${SrapProtocol.bytesToHex(data)}")
+            }
+            if (fitDownloader?.handlePacket(data) == true) {
+                return
+            }
             SrapProtocol.parseNodeBasicInfo(data)?.let { info ->
                 nodeInfo = info
                 log("HANDSHAKE OK: nodeAddr=0x%02X nodeId=%d fw=%s mtu=%d".format(
@@ -558,13 +596,6 @@ object C506BleManager {
                     )
                 )
                 return
-            }
-            if (data.size >= 4 && data[2] == SrapProtocol.RES_SYSTEM && data[3] == SrapProtocol.PAGE_FILE_LIST_GET) {
-                val ascii = data.drop(4).map { b ->
-                    val c = b.toInt() and 0xFF
-                    if (c in 32..126) c.toChar() else '.'
-                }.joinToString("")
-                log("FILE_LIST ASCII: $ascii")
             }
         }
     }
