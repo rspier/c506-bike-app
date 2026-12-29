@@ -32,6 +32,9 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     private var deviceAdapter: ArrayAdapter<String>? = null
     private var deviceDialog: AlertDialog? = null
     private var rideListDialog: AlertDialog? = null
+    private var appFilterDialog: AlertDialog? = null
+    private var iconProbeDialog: AlertDialog? = null
+    private var nextProbeOrigin: Int = 1
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -144,6 +147,16 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
             }
             agnssPickerLauncher.launch(arrayOf("*/*"))
         }
+        findViewById<MaterialButton>(R.id.btnAppFilter).setOnClickListener {
+            showAppFilterDialog()
+        }
+        findViewById<MaterialButton>(R.id.btnProbeIcons).setOnClickListener {
+            if (C506BleManager.state != C506BleManager.ConnState.READY) {
+                Toast.makeText(this, "Connect to C506 first", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            showIconProbeDialog()
+        }
         findViewById<MaterialButton>(R.id.btnClearLog).setOnClickListener {
             C506BleManager.clearLog()
             tvLog.text = ""
@@ -162,6 +175,10 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         deviceDialog = null
         rideListDialog?.dismiss()
         rideListDialog = null
+        appFilterDialog?.dismiss()
+        appFilterDialog = null
+        iconProbeDialog?.dismiss()
+        iconProbeDialog = null
         C506BleManager.removeListener(this)
         super.onStop()
     }
@@ -229,6 +246,93 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         requiredBlePermissions().all {
             ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
         }
+
+    private fun showAppFilterDialog() {
+        val pm = packageManager
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val pkgSet = linkedSetOf<String>()
+        pkgSet.addAll(C506BleManager.getSeenApps(this))
+        pkgSet.addAll(C506BleManager.getMutedApps(this))
+        pm.queryIntentActivities(launcherIntent, 0).forEach { ri ->
+            ri.activityInfo?.packageName?.let { pkgSet.add(it) }
+        }
+        pkgSet.remove(packageName)
+
+        if (pkgSet.isEmpty()) {
+            Toast.makeText(this, "No apps found yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val muted = C506BleManager.getMutedApps(this)
+        val entries = pkgSet.map { pkg ->
+            val label = NotificationFormatter.getAppLabel(this, pkg).ifBlank { pkg }
+            pkg to "$label"
+        }.sortedBy { it.second.lowercase() }
+
+        val labels = entries.map { it.second }.toTypedArray()
+        val checked = entries.map { !muted.contains(it.first) }.toBooleanArray()
+
+        appFilterDialog?.dismiss()
+        appFilterDialog = AlertDialog.Builder(this)
+            .setTitle("Forward Notifications From")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                val pkg = entries[which].first
+                C506BleManager.setAppMuted(this, pkg, !isChecked)
+            }
+            .setPositiveButton("Done", null)
+            .setOnDismissListener { appFilterDialog = null }
+            .show()
+    }
+
+    private fun showIconProbeDialog() {
+        val maxOrigin = 20
+        val items = mutableListOf<String>()
+        for (i in 1..maxOrigin) {
+            items.add("$i: ${SrapProtocol.originLabel(i.toByte())}")
+        }
+        items.add("Incoming Call Test")
+        items.add("Call Hangup Test")
+
+        iconProbeDialog?.dismiss()
+        iconProbeDialog = AlertDialog.Builder(this)
+            .setTitle("Probe C506 Icons & Call Banner")
+            .setItems(items.toTypedArray()) { _, which ->
+                when (which) {
+                    maxOrigin -> {
+                        C506BleManager.sendPhoneIncoming("Test Caller")
+                        Toast.makeText(this, "Sent incoming call test", Toast.LENGTH_SHORT).show()
+                    }
+                    maxOrigin + 1 -> {
+                        C506BleManager.sendPhoneHangup()
+                        Toast.makeText(this, "Sent hangup test", Toast.LENGTH_SHORT).show()
+                    }
+                    else -> {
+                        val originId = (which + 1).toByte()
+                        val label = SrapProtocol.originLabel(originId)
+                        C506BleManager.sendNotification(
+                            originId,
+                            "Origin $originId",
+                            "Testing icon: $label"
+                        )
+                        nextProbeOrigin = if (originId >= maxOrigin) 1 else originId + 1
+                    }
+                }
+            }
+            .setNeutralButton("Send #$nextProbeOrigin") { _, _ ->
+                val originId = nextProbeOrigin.toByte()
+                val label = SrapProtocol.originLabel(originId)
+                C506BleManager.sendNotification(
+                    originId,
+                    "Origin $originId",
+                    "Testing icon: $label"
+                )
+                nextProbeOrigin = if (nextProbeOrigin >= maxOrigin) 1 else nextProbeOrigin + 1
+                showIconProbeDialog()
+            }
+            .setNegativeButton("Close", null)
+            .setOnDismissListener { iconProbeDialog = null }
+            .show()
+    }
 
     private fun requestBlePermissions() {
         permLauncher.launch(requiredBlePermissions())
