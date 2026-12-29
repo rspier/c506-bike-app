@@ -188,6 +188,8 @@ class C506FitDownloader(
         return true
     }
 
+    private var lastProgressEmitMs: Long = 0L
+
     private fun handleFilePacket(data: ByteArray): Boolean {
         if (phase != Phase.RECEIVING) return false
         val pkt = SrapProtocol.parseFilePacket(data) ?: return false
@@ -197,10 +199,14 @@ class C506FitDownloader(
             chunks[idx0] = pkt.payload
             receivedCount++
         }
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        if (receivedCount == 1 || receivedCount >= expectedPackages || (nowMs - lastProgressEmitMs) >= 100L) {
+            lastProgressEmitMs = nowMs
+            onProgress("Downloading ${C506FitDownloader.formatRideDisplayName(currentKey)}", receivedCount, expectedPackages)
+        }
         if (receivedCount % 10 == 0 || receivedCount == expectedPackages) {
             log("FIT progress: $receivedCount / $expectedPackages packets (last idx=${pkt.index})")
         }
-        onProgress("Downloading $currentKey", receivedCount, expectedPackages)
         if (receivedCount >= expectedPackages) {
             finishDownload()
         }
@@ -279,11 +285,17 @@ class C506FitDownloader(
             return File(rawName).name
         }
 
-        fun listDownloadedFileNames(context: Context): Set<String> {
-            val names = mutableSetOf<String>()
+        fun listDownloadedFileNames(context: Context): Set<String> =
+            listDownloadedFiles(context).keys
+
+        fun listDownloadedFiles(context: Context): Map<String, android.net.Uri> {
+            val map = linkedMapOf<String, android.net.Uri>()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
-                    val projection = arrayOf(MediaStore.Downloads.DISPLAY_NAME)
+                    val projection = arrayOf(
+                        MediaStore.Downloads._ID,
+                        MediaStore.Downloads.DISPLAY_NAME
+                    )
                     val selection = "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?"
                     val args = arrayOf("%C506Bridge%")
                     context.contentResolver.query(
@@ -293,18 +305,66 @@ class C506FitDownloader(
                         args,
                         null
                     )?.use { cursor ->
-                        val col = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                        val idCol = cursor.getColumnIndex(MediaStore.Downloads._ID)
+                        val nameCol = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
                         while (cursor.moveToNext()) {
-                            if (col >= 0) cursor.getString(col)?.let { names.add(it) }
+                            if (idCol >= 0 && nameCol >= 0) {
+                                val id = cursor.getLong(idCol)
+                                val name = cursor.getString(nameCol) ?: continue
+                                val uri = android.content.ContentUris.withAppendedId(
+                                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                    id
+                                )
+                                map[name] = uri
+                            }
                         }
                     }
                 } catch (_: Exception) {
                 }
             } else {
                 val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "C506Bridge")
-                dir.listFiles()?.forEach { names.add(it.name) }
+                dir.listFiles()?.forEach { map[it.name] = android.net.Uri.fromFile(it) }
             }
-            return names
+            return map
         }
+
+        private val COMPACT_DATE_REGEX = Regex("(\\d{4})(\\d{2})(\\d{2})[_-]?(\\d{2})(\\d{2})(\\d{2})?")
+        private val SEP_DATE_REGEX = Regex("(\\d{4})-(\\d{2})-(\\d{2})[_T\\s-](\\d{2})[:\\-_](\\d{2})(?:[:\\-_](\\d{2}))?")
+
+        fun extractRideSortKey(fileName: String): String {
+            SEP_DATE_REGEX.find(fileName)?.let { m ->
+                val (y, mo, d, h, mi) = m.destructured
+                val s = m.groupValues.getOrNull(6)?.ifEmpty { "00" } ?: "00"
+                return "$y$mo$d$h$mi$s"
+            }
+            COMPACT_DATE_REGEX.find(fileName)?.let { m ->
+                val (y, mo, d, h, mi) = m.destructured
+                val s = m.groupValues.getOrNull(6)?.ifEmpty { "00" } ?: "00"
+                return "$y$mo$d$h$mi$s"
+            }
+            return fileName
+        }
+
+        fun formatRideDisplayName(fileName: String): String {
+            val base = fileName.removeSuffix(".fit").removeSuffix(".FIT")
+            SEP_DATE_REGEX.find(base)?.let { m ->
+                val (y, mo, d, h, mi) = m.destructured
+                return "$y-$mo-$d $h:$mi"
+            }
+            COMPACT_DATE_REGEX.find(base)?.let { m ->
+                val (y, mo, d, h, mi) = m.destructured
+                val moInt = mo.toIntOrNull() ?: 0
+                val dInt = d.toIntOrNull() ?: 0
+                val hInt = h.toIntOrNull() ?: -1
+                val miInt = mi.toIntOrNull() ?: -1
+                if (moInt in 1..12 && dInt in 1..31 && hInt in 0..23 && miInt in 0..59) {
+                    return "$y-$mo-$d $h:$mi"
+                }
+            }
+            return fileName
+        }
+
+        fun sortRidesNewestFirst(fileNames: List<String>): List<String> =
+            fileNames.sortedByDescending { extractRideSortKey(it) }
     }
 }
