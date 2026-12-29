@@ -78,7 +78,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
             C506BleManager.startScan(this)
         }
         findViewById<MaterialButton>(R.id.btnDisconnect).setOnClickListener {
-            C506BleManager.disconnect()
+            C506ForegroundService.stop(this)
         }
         findViewById<MaterialButton>(R.id.btnTestNotify).setOnClickListener {
             val ok = C506BleManager.sendNotification(
@@ -147,7 +147,10 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
                 .setAdapter(adapter) { dialog, which ->
                     dialog.dismiss()
                     deviceDialog = null
-                    foundDevices.getOrNull(which)?.let { C506BleManager.connect(this, it) }
+                    foundDevices.getOrNull(which)?.let {
+                        C506BleManager.connect(this, it)
+                        C506ForegroundService.start(this)
+                    }
                 }
                 .setNegativeButton("Cancel") { dialog, _ ->
                     dialog.dismiss()
@@ -163,12 +166,18 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         }
     }
 
-    private fun requiredBlePermissions(): Array<String> =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
+    private fun requiredBlePermissions(): Array<String> = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+            Manifest.permission.BLUETOOTH_SCAN,
+            Manifest.permission.BLUETOOTH_CONNECT,
+            Manifest.permission.POST_NOTIFICATIONS
+        )
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> arrayOf(
+            Manifest.permission.BLUETOOTH_SCAN,
+            Manifest.permission.BLUETOOTH_CONNECT
+        )
+        else -> arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
 
     private fun hasBlePermissions(): Boolean =
         requiredBlePermissions().all {
