@@ -83,7 +83,7 @@ object SrapProtocol {
         val firmwareMinor: Int
     ) {
         val firmwareVersion: String
-            get() = String.format("%.3f", (firmwareMajor * 100.0 + firmwareMinor) / 1000.0)
+            get() = String.format(java.util.Locale.US, "%.3f", (firmwareMajor * 100.0 + firmwareMinor) / 1000.0)
     }
 
     data class FileInfoResponse(
@@ -142,7 +142,7 @@ object SrapProtocol {
     ): ByteArray {
         val cleanTitle = if (sanitize) sanitizeForDevice(title) else title
         val cleanMsg = if (sanitize) sanitizeForDevice(message) else message
-        val maxTitleBytes = (mtu - 3 - 8).coerceIn(0, maxTitleCap)
+        val maxTitleBytes = (mtu - 3 - 8).coerceIn(0, maxTitleCap.coerceIn(0, 255))
         val titleBytes = truncateUtf8(cleanTitle, maxTitleBytes, addEllipsis = true)
         val maxMsgBytes = (mtu - 7 - titleBytes.size - 4).coerceAtLeast(0).coerceAtMost(255)
         val msgBytes = truncateUtf8(cleanMsg, maxMsgBytes, addEllipsis = true)
@@ -158,8 +158,9 @@ object SrapProtocol {
         return buf.array()
     }
 
-    fun buildPhoneIncoming(nodeAddress: Byte, caller: String): ByteArray {
-        val callerBytes = truncateUtf8(sanitizeForDevice(caller), 48, addEllipsis = true)
+    fun buildPhoneIncoming(nodeAddress: Byte, caller: String, mtu: Int = 247): ByteArray {
+        val maxCallerBytes = (mtu - 3 - 7).coerceIn(0, 48)
+        val callerBytes = truncateUtf8(sanitizeForDevice(caller), maxCallerBytes, addEllipsis = true)
         val hdr = header(nodeAddress, FN_WRITE, RES_SYSTEM, PAGE_NOTIFICATION)
         val buf = ByteBuffer.allocate(hdr.size + 3 + callerBytes.size)
         buf.put(hdr)
@@ -286,15 +287,6 @@ object SrapProtocol {
         return buf.array()
     }
 
-    /** Packet ACK / window notification for file downloads. */
-    fun buildFilePacketAck(nodeAddress: Byte, index: Int): ByteArray {
-        val buf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
-        buf.put(header(nodeAddress, FN_READ, RES_SYSTEM, PAGE_COMMON_FILE))
-        buf.putShort(index.toShort())
-        buf.putShort(0)
-        return buf.array()
-    }
-
     /** Bulk file chunk sent on CC06 when uploading (e.g., AGNSS ephemeris). */
     fun buildFilePacketData(nodeAddress: Byte, index: Int, chunk: ByteArray): ByteArray {
         val buf = ByteBuffer.allocate(8 + chunk.size).order(ByteOrder.LITTLE_ENDIAN)
@@ -401,6 +393,8 @@ object SrapProtocol {
         else -> "Origin #${origin.toInt() and 0xFF}"
     }
 
+    private val MULTI_SPACE_REGEX = Regex("\\s{2,}")
+
     /**
      * Strips emojis, pictographs, variation selectors, and zero-width joiners that
      * bike-computer fonts typically render as blank boxes and that waste UTF-8 bytes.
@@ -431,7 +425,7 @@ object SrapProtocol {
             }
             i += charCount
         }
-        return sb.toString().replace(Regex("\\s{2,}"), " ").trim()
+        return sb.toString().replace(MULTI_SPACE_REGEX, " ").trim()
     }
 
     fun truncateUtf8(text: String, maxBytes: Int, addEllipsis: Boolean = false): ByteArray {

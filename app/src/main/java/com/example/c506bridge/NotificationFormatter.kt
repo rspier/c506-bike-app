@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Parcelable
 import android.service.notification.StatusBarNotification
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Extracts and formats Android notifications into concise title/message pairs
@@ -20,6 +21,14 @@ object NotificationFormatter {
         val isCall: Boolean
     )
 
+    internal data class BodyResult(
+        val inlineSender: String?,
+        val body: String
+    )
+
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val appLabelCache = ConcurrentHashMap<String, String>()
+
     fun format(context: Context, sbn: StatusBarNotification): Formatted? {
         val notif = sbn.notification ?: return null
         val extras = notif.extras ?: return null
@@ -27,13 +36,14 @@ object NotificationFormatter {
         val origin = SrapProtocol.originForPackage(pkg)
         val isCall = notif.category == Notification.CATEGORY_CALL
 
-        var title = extractTitle(extras)
-        var text = extractBody(extras)
+        val rawTitle = extractTitle(extras)
+        val bodyResult = extractBody(extras)
 
-        if (title.isBlank() && text.isBlank()) return null
+        if (rawTitle.isBlank() && bodyResult.body.isBlank()) return null
 
-        val baseTitle = SrapProtocol.sanitizeForDevice(title)
-        val cleanText = SrapProtocol.sanitizeForDevice(text)
+        val baseTitle = SrapProtocol.sanitizeForDevice(rawTitle)
+        val cleanText = SrapProtocol.sanitizeForDevice(bodyResult.body)
+        val cleanInlineSender = bodyResult.inlineSender?.let { SrapProtocol.sanitizeForDevice(it) }?.takeIf { it.isNotBlank() }
         if (baseTitle.isBlank() && cleanText.isBlank()) return null
 
         val appLabel = if (!isCall && origin == SrapProtocol.ORIGIN_OTHER) {
@@ -50,27 +60,17 @@ object NotificationFormatter {
         }
 
         // The C506's short popup banner displays the hardcoded origin label (e.g. "OTHER")
-        // instead of the title field, so put a compact 3-char sender tag at the front of message.
+        // instead of the title field, so put uppercase sender initials at the front of message.
         val bannerText = if (isCall) {
             cleanText
         } else {
-            buildCompactBannerText(baseTitle, cleanText)
+            buildCompactBannerText(cleanInlineSender ?: baseTitle, cleanText)
         }
 
         return Formatted(origin = origin, title = displayTitle, text = bannerText, isCall = isCall)
     }
 
     internal fun buildCompactBannerText(sender: String, body: String): String {
-        // For group MessagingStyle bodies already formatted as "Alice: text", shorten "Alice" to "A"
-        val colonIdx = body.indexOf(':')
-        if (colonIdx in 2..24) {
-            val inlineSender = body.substring(0, colonIdx).trim()
-            val rest = body.substring(colonIdx + 1).trim()
-            if (rest.isNotEmpty() && inlineSender.split(' ').size <= 2) {
-                val tag = shortSenderTag(inlineSender)
-                if (tag.isNotEmpty()) return "$tag: $rest"
-            }
-        }
         val tag = shortSenderTag(sender)
         return when {
             tag.isEmpty() -> body
@@ -79,14 +79,12 @@ object NotificationFormatter {
         }
     }
 
-    internal fun shortSenderTag(name: String): String {
-        val initials = name.trim()
-            .split(Regex("\\s+"))
+    internal fun shortSenderTag(name: String): String =
+        name.trim()
+            .split(WHITESPACE_REGEX)
             .mapNotNull { word -> word.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar() }
             .take(3)
             .joinToString("")
-        return initials
-    }
 
     private fun shortAppLabel(label: String): String {
         val trimmed = label.trim()
@@ -104,10 +102,9 @@ object NotificationFormatter {
         return baseTitle
     }
 
-    private fun extractBody(extras: Bundle): String {
-        // 1. MessagingStyle: show latest message (and sender if in a group conversation)
-        val latestMsg = extractLatestMessagingStyleText(extras)
-        if (!latestMsg.isNullOrBlank()) return latestMsg
+    private fun extractBody(extras: Bundle): BodyResult {
+        // 1. MessagingStyle: return structured sender/body so colons in normal messages aren't mangled
+        extractLatestMessagingStyle(extras)?.let { return it }
 
         // 2. InboxStyle (e.g. Gmail summary): show up to 2 non-empty lines instead of "3 new messages"
         val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
@@ -115,22 +112,23 @@ object NotificationFormatter {
             val joined = textLines.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
                 .take(2)
                 .joinToString(" | ")
-            if (joined.isNotBlank()) return joined
+            if (joined.isNotBlank()) return BodyResult(null, joined)
         }
 
         // 3. Prefer EXTRA_BIG_TEXT when it provides more detail than EXTRA_TEXT
         val shortText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim() ?: ""
-        return when {
+        val body = when {
             bigText.length > shortText.length -> bigText
             shortText.isNotEmpty() -> shortText
             bigText.isNotEmpty() -> bigText
             else -> extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim() ?: ""
         }
+        return BodyResult(null, body)
     }
 
     @Suppress("DEPRECATION")
-    private fun extractLatestMessagingStyleText(extras: Bundle): String? {
+    private fun extractLatestMessagingStyle(extras: Bundle): BodyResult? {
         val rawMessages: Array<Parcelable>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             extras.getParcelableArray(Notification.EXTRA_MESSAGES, Parcelable::class.java)
         } else {
@@ -144,18 +142,24 @@ object NotificationFormatter {
 
         val convTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
         val sender = last.getCharSequence("sender")?.toString()?.trim().orEmpty()
-        return if (!convTitle.isNullOrBlank() && sender.isNotEmpty() && sender != convTitle) {
-            "$sender: $body"
+        val inlineSender = if (!convTitle.isNullOrBlank() && sender.isNotEmpty() && sender != convTitle) {
+            sender
         } else {
-            body
+            null
         }
+        return BodyResult(inlineSender, body)
     }
 
-    fun getAppLabel(context: Context, packageName: String): String = try {
-        val pm = context.packageManager
-        val info = pm.getApplicationInfo(packageName, 0)
-        pm.getApplicationLabel(info).toString()
-    } catch (_: Exception) {
-        ""
+    fun getAppLabel(context: Context, packageName: String): String {
+        appLabelCache[packageName]?.let { return it }
+        val label = try {
+            val pm = context.packageManager
+            val info = pm.getApplicationInfo(packageName, 0)
+            pm.getApplicationLabel(info).toString()
+        } catch (_: Exception) {
+            ""
+        }
+        appLabelCache[packageName] = label
+        return label
     }
 }
