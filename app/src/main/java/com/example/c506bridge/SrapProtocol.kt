@@ -136,12 +136,15 @@ object SrapProtocol {
         mtu: Int,
         origin: Byte,
         title: String,
-        message: String
+        message: String,
+        maxTitleCap: Int = 40
     ): ByteArray {
-        val maxTitleBytes = (mtu - 3 - 8).coerceIn(0, 100)
-        val titleBytes = truncateUtf8(title, maxTitleBytes)
+        val cleanTitle = sanitizeForDevice(title)
+        val cleanMsg = sanitizeForDevice(message)
+        val maxTitleBytes = (mtu - 3 - 8).coerceIn(0, maxTitleCap)
+        val titleBytes = truncateUtf8(cleanTitle, maxTitleBytes, addEllipsis = true)
         val maxMsgBytes = (mtu - 7 - titleBytes.size - 4).coerceAtLeast(0).coerceAtMost(255)
-        val msgBytes = truncateUtf8(message, maxMsgBytes)
+        val msgBytes = truncateUtf8(cleanMsg, maxMsgBytes, addEllipsis = true)
         val hdr = header(nodeAddress, FN_WRITE, RES_SYSTEM, PAGE_NOTIFICATION)
         val buf = ByteBuffer.allocate(hdr.size + 4 + titleBytes.size + msgBytes.size)
         buf.put(hdr)
@@ -155,7 +158,7 @@ object SrapProtocol {
     }
 
     fun buildPhoneIncoming(nodeAddress: Byte, caller: String): ByteArray {
-        val callerBytes = truncateUtf8(caller, 100)
+        val callerBytes = truncateUtf8(sanitizeForDevice(caller), 48, addEllipsis = true)
         val hdr = header(nodeAddress, FN_WRITE, RES_SYSTEM, PAGE_NOTIFICATION)
         val buf = ByteBuffer.allocate(hdr.size + 3 + callerBytes.size)
         buf.put(hdr)
@@ -385,10 +388,57 @@ object SrapProtocol {
         ) ORIGIN_SMS else ORIGIN_OTHER
     }
 
-    fun truncateUtf8(text: String, maxBytes: Int): ByteArray {
+    fun originLabel(origin: Byte): String = when (origin) {
+        ORIGIN_SMS -> "SMS"
+        ORIGIN_QQ -> "QQ"
+        ORIGIN_WECHAT -> "WeChat"
+        ORIGIN_OTHER -> "Other"
+        ORIGIN_SKYPE -> "Skype"
+        ORIGIN_WHATSAPP -> "WhatsApp"
+        ORIGIN_EMAIL -> "Email"
+        ORIGIN_LINE -> "Line"
+        else -> "Origin #${origin.toInt() and 0xFF}"
+    }
+
+    /**
+     * Strips emojis, pictographs, variation selectors, and zero-width joiners that
+     * bike-computer fonts typically render as blank boxes and that waste UTF-8 bytes.
+     * Collapses newlines and repeated whitespace into single spaces.
+     */
+    fun sanitizeForDevice(text: String): String {
+        if (text.isEmpty()) return ""
+        val sb = StringBuilder(text.length)
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val isEmojiOrUnsupported =
+                cp in 0x1F000..0x1FFFF || // Supplementary pictographs, emoticons, symbols, flags
+                cp in 0x2600..0x27BF ||   // Misc symbols & dingbats
+                cp in 0xFE00..0xFE0F ||   // Variation selectors
+                cp == 0x200D ||           // Zero-width joiner
+                cp == 0x20E3 ||           // Combining enclosing keycap
+                cp == 0xFEFF              // BOM
+            if (isEmojiOrUnsupported) {
+                i += charCount
+                continue
+            }
+            if (cp == '\n'.code || cp == '\r'.code || cp == '\t'.code) {
+                sb.append(' ')
+            } else {
+                sb.appendCodePoint(cp)
+            }
+            i += charCount
+        }
+        return sb.toString().replace(Regex("\\s{2,}"), " ").trim()
+    }
+
+    fun truncateUtf8(text: String, maxBytes: Int, addEllipsis: Boolean = false): ByteArray {
         if (maxBytes <= 0 || text.isEmpty()) return ByteArray(0)
         val full = text.toByteArray(StandardCharsets.UTF_8)
         if (full.size <= maxBytes) return full
+        val ellipsis = if (addEllipsis && maxBytes >= 4) "..." else ""
+        val limit = maxBytes - ellipsis.length
         val sb = StringBuilder()
         var used = 0
         var i = 0
@@ -396,12 +446,12 @@ object SrapProtocol {
             val cp = text.codePointAt(i)
             val charStr = String(Character.toChars(cp))
             val len = charStr.toByteArray(StandardCharsets.UTF_8).size
-            if (used + len > maxBytes) break
+            if (used + len > limit) break
             sb.append(charStr)
             used += len
             i += Character.charCount(cp)
         }
-        return sb.toString().toByteArray(StandardCharsets.UTF_8)
+        return (sb.toString().trimEnd() + ellipsis).toByteArray(StandardCharsets.UTF_8)
     }
 
     fun bytesToHex(bytes: ByteArray): String =
