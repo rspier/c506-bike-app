@@ -44,9 +44,19 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
             }
         }
 
+        @Volatile private var userStopped = false
+
         fun stop(context: Context) {
+            userStopped = true
             C506BleManager.disconnect()
-            context.stopService(Intent(context, C506ForegroundService::class.java))
+            val intent = Intent(context, C506ForegroundService::class.java).apply {
+                action = ACTION_STOP
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+                context.stopService(Intent(context, C506ForegroundService::class.java))
+            }
         }
     }
 
@@ -54,27 +64,46 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
     private var reconnectAttempt = 0
     private var disconnectedSinceMs = 0L
     private var stoppedByUser = false
+    private var passiveReconnectActive = false
+    private var lastNotifUpdateMs = 0L
+    private var lastNotifText = ""
     private var reconnectRunnable: Runnable? = null
     private var giveUpRunnable: Runnable? = null
+    private lateinit var openPendingIntent: PendingIntent
+    private lateinit var stopPendingIntent: PendingIntent
 
     override fun onCreate() {
         super.onCreate()
         C506BleManager.init(applicationContext)
         createChannel()
-        C506BleManager.addListener(this)
+        openPendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        stopPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, C506ForegroundService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        C506BleManager.addListener(this, replayState = false)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stoppedByUser = true
-            cancelReconnect()
-            C506BleManager.disconnect()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            shutdownService()
             return START_NOT_STICKY
         }
 
+        userStopped = false
         stoppedByUser = false
+        reconnectAttempt = 0
+        disconnectedSinceMs = 0L
+        passiveReconnectActive = false
+        lastNotifText = ""
+
         val notif = buildNotification(C506BleManager.statusDetail)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -93,10 +122,11 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
 
         val shouldAutoConnect = intent?.getBooleanExtra(EXTRA_AUTO_CONNECT, true) ?: true
         if (shouldAutoConnect && C506BleManager.state == C506BleManager.ConnState.DISCONNECTED) {
-            C506BleManager.reconnectLast(this, autoConnect = true)
+            disconnectedSinceMs = android.os.SystemClock.elapsedRealtime()
             armGiveUpTimer()
+            C506BleManager.reconnectLast(this, autoConnect = true)
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -105,18 +135,29 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
         super.onDestroy()
     }
 
+    private fun shutdownService() {
+        stoppedByUser = true
+        userStopped = true
+        cancelReconnect()
+        C506BleManager.disconnect()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStateChanged(state: C506BleManager.ConnState, detail: String) {
-        updateNotification(detail)
+        if (stoppedByUser || userStopped) return
+        updateNotification(detail, force = true)
         when (state) {
             C506BleManager.ConnState.READY -> {
                 reconnectAttempt = 0
                 disconnectedSinceMs = 0L
+                passiveReconnectActive = false
                 cancelReconnect()
             }
             C506BleManager.ConnState.DISCONNECTED -> {
-                if (!stoppedByUser && C506BleManager.getLastAddress(this) != null) {
+                if (!stoppedByUser && !userStopped && C506BleManager.getLastAddress(this) != null) {
                     if (disconnectedSinceMs == 0L) {
                         disconnectedSinceMs = android.os.SystemClock.elapsedRealtime()
                     }
@@ -140,27 +181,23 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
 
     override fun onTransferProgress(label: String, current: Int, total: Int) {
         val text = if (total > 1) "$label ($current/$total)" else label
-        updateNotification(text)
+        updateNotification(text, force = false)
     }
 
-    override fun onTransferComplete(label: String, savedUri: android.net.Uri?, savedName: String?) {
-        updateNotification(label)
+    override fun onTransferComplete(label: String, savedUri: android.net.Uri?, savedName: String?, isReplay: Boolean) {
+        if (!isReplay) updateNotification(label, force = true)
     }
 
-    override fun onTransferError(error: String) {
-        updateNotification("Transfer error: $error")
+    override fun onTransferError(error: String, isReplay: Boolean) {
+        if (!isReplay) updateNotification("Transfer error: $error", force = true)
     }
 
     private fun armGiveUpTimer() {
         if (giveUpRunnable != null) return
         val r = Runnable {
             giveUpRunnable = null
-            if (!stoppedByUser && C506BleManager.state != C506BleManager.ConnState.READY) {
-                stoppedByUser = true
-                reconnectRunnable?.let { handler.removeCallbacks(it) }
-                reconnectRunnable = null
-                C506BleManager.disconnect()
-                updateNotification("Disconnected (stopped auto-reconnect after 20m)")
+            if (!stoppedByUser && !userStopped && C506BleManager.state != C506BleManager.ConnState.READY) {
+                shutdownService()
             }
         }
         giveUpRunnable = r
@@ -171,9 +208,7 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
         if (reconnectRunnable != null) return
         val elapsed = android.os.SystemClock.elapsedRealtime() - disconnectedSinceMs
         if (elapsed >= MAX_RECONNECT_WINDOW_MS) {
-            stoppedByUser = true
-            cancelReconnect()
-            updateNotification("Disconnected (stopped auto-reconnect after 20m)")
+            shutdownService()
             return
         }
         armGiveUpTimer()
@@ -182,16 +217,24 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
             reconnectAttempt++
             val r = Runnable {
                 reconnectRunnable = null
-                if (!stoppedByUser && C506BleManager.state == C506BleManager.ConnState.DISCONNECTED) {
+                if (!stoppedByUser && !userStopped && C506BleManager.state == C506BleManager.ConnState.DISCONNECTED) {
                     C506BleManager.reconnectLast(applicationContext, autoConnect = false)
                 }
             }
             reconnectRunnable = r
             handler.postDelayed(r, delay)
         } else {
-            // Hand off to low-power BLE controller passive auto-reconnect until the 20m cutoff
-            updateNotification("Waiting for C506 (low-power)...")
-            C506BleManager.reconnectLast(applicationContext, autoConnect = true)
+            val delay = if (passiveReconnectActive) 30_000L else 0L
+            passiveReconnectActive = true
+            val r = Runnable {
+                reconnectRunnable = null
+                if (!stoppedByUser && !userStopped && C506BleManager.state == C506BleManager.ConnState.DISCONNECTED) {
+                    updateNotification("Waiting for C506 (low-power)...", force = true)
+                    C506BleManager.reconnectLast(applicationContext, autoConnect = true)
+                }
+            }
+            reconnectRunnable = r
+            if (delay == 0L) r.run() else handler.postDelayed(r, delay)
         }
     }
 
@@ -216,32 +259,28 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
     }
 
     private fun buildNotification(detail: String): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val stopIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, C506ForegroundService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("C506 Bridge")
             .setContentText(detail)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(openIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Disconnect", stopIntent)
+            .setContentIntent(openPendingIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Disconnect", stopPendingIntent)
             .build()
     }
 
-    private fun updateNotification(detail: String) {
+    private fun updateNotification(detail: String, force: Boolean = true) {
+        if (detail == lastNotifText) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && (now - lastNotifUpdateMs) < 1_000L) return
+        lastNotifUpdateMs = now
+        lastNotifText = detail
         val nm = getSystemService(NotificationManager::class.java) ?: return
-        nm.notify(NOTIFICATION_ID, buildNotification(detail))
+        try {
+            nm.notify(NOTIFICATION_ID, buildNotification(detail))
+        } catch (_: SecurityException) {
+            // POST_NOTIFICATIONS may be denied on Android 13+
+        }
     }
 }

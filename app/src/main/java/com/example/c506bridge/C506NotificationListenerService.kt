@@ -39,6 +39,7 @@ class C506NotificationListenerService : NotificationListenerService() {
         if (!isCall && (sbn.isOngoing || (notif.flags and Notification.FLAG_ONGOING_EVENT) != 0)) return
 
         C506BleManager.recordSeenApp(ctx, pkg)
+        if (C506BleManager.state != C506BleManager.ConnState.READY) return
         if (C506BleManager.isAppMuted(ctx, pkg)) return
 
         val formatted = NotificationFormatter.format(ctx, sbn) ?: return
@@ -46,16 +47,10 @@ class C506NotificationListenerService : NotificationListenerService() {
         if (isCall) {
             val caller = formatted.title.ifBlank { formatted.text }
             if (caller.isBlank()) return
-            val shouldSend = synchronized(filterLock) {
-                if (activeCallKey == sbn.key) {
-                    false
-                } else {
-                    activeCallKey = sbn.key
-                    true
-                }
-            }
-            if (shouldSend) {
-                C506BleManager.sendPhoneIncoming(caller)
+            val alreadyActive = synchronized(filterLock) { activeCallKey == sbn.key }
+            if (alreadyActive) return
+            if (C506BleManager.sendPhoneIncoming(caller)) {
+                synchronized(filterLock) { activeCallKey = sbn.key }
             }
             return
         }
@@ -71,6 +66,13 @@ class C506NotificationListenerService : NotificationListenerService() {
             if (lastPkgTime != null && (now - lastPkgTime) < APP_THROTTLE_MS) {
                 return@synchronized false
             }
+            true
+        }
+        if (!allow) return
+
+        if (!C506BleManager.sendNotification(formatted.origin, formatted.title, formatted.text)) return
+
+        synchronized(filterLock) {
             lastByKey[sbn.key] = DedupEntry(sig, now)
             if (lastByKey.size > MAX_DEDUP_ENTRIES) {
                 val it = lastByKey.entries.iterator()
@@ -80,11 +82,10 @@ class C506NotificationListenerService : NotificationListenerService() {
                 }
             }
             lastSentByPackage[pkg] = now
-            true
+            if (lastSentByPackage.size > MAX_DEDUP_ENTRIES) {
+                lastSentByPackage.entries.removeAll { (now - it.value) >= APP_THROTTLE_MS }
+            }
         }
-        if (!allow) return
-
-        C506BleManager.sendNotification(formatted.origin, formatted.title, formatted.text)
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
