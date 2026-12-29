@@ -39,6 +39,8 @@ object C506BleManager {
     private const val PREFS_NAME = "c506_bridge_prefs"
     private const val KEY_FORWARD_ENABLED = "forward_enabled"
     private const val KEY_LAST_ADDRESS = "last_device_address"
+    private const val KEY_MUTED_APPS = "muted_apps"
+    private const val KEY_SEEN_APPS = "seen_apps"
     private const val MAX_LOG_LINES = 200
     private const val SCAN_TIMEOUT_MS = 12_000L
     private const val MTU_TIMEOUT_MS = 3_000L
@@ -94,6 +96,37 @@ object C506BleManager {
     fun getLastAddress(context: Context): String? =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_LAST_ADDRESS, null)
+
+    fun getMutedApps(context: Context): Set<String> =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getStringSet(KEY_MUTED_APPS, emptySet())
+            ?.toSet() ?: emptySet()
+
+    fun isAppMuted(context: Context, packageName: String): Boolean =
+        getMutedApps(context).contains(packageName)
+
+    fun setAppMuted(context: Context, packageName: String, muted: Boolean) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val updated = prefs.getStringSet(KEY_MUTED_APPS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        if (muted) updated.add(packageName) else updated.remove(packageName)
+        prefs.edit().putStringSet(KEY_MUTED_APPS, updated).apply()
+    }
+
+    fun recordSeenApp(context: Context, packageName: String) {
+        if (packageName.isBlank()) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val current = prefs.getStringSet(KEY_SEEN_APPS, emptySet()) ?: emptySet()
+        if (!current.contains(packageName)) {
+            val updated = current.toMutableSet()
+            updated.add(packageName)
+            prefs.edit().putStringSet(KEY_SEEN_APPS, updated).apply()
+        }
+    }
+
+    fun getSeenApps(context: Context): Set<String> =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getStringSet(KEY_SEEN_APPS, emptySet())
+            ?.toSet() ?: emptySet()
 
     fun addListener(listener: Listener) {
         val action = Runnable {
@@ -285,6 +318,28 @@ object C506BleManager {
         val pkt = SrapProtocol.buildNotification(info.primaryNodeAddress, negotiatedMtu, origin, title, message)
         enqueueGattOp {
             log("TX NOTIFY [$origin] (${pkt.size}B): ${SrapProtocol.bytesToHex(pkt)}")
+            writeCharacteristicNoResp(cc05, pkt)
+        }
+        return true
+    }
+
+    fun sendPhoneIncoming(caller: String): Boolean {
+        val info = nodeInfo
+        if (state != ConnState.READY || info == null) return false
+        val pkt = SrapProtocol.buildPhoneIncoming(info.primaryNodeAddress, caller)
+        enqueueGattOp {
+            log("TX CALL INCOMING (${pkt.size}B): ${SrapProtocol.bytesToHex(pkt)}")
+            writeCharacteristicNoResp(cc05, pkt)
+        }
+        return true
+    }
+
+    fun sendPhoneHangup(): Boolean {
+        val info = nodeInfo
+        if (state != ConnState.READY || info == null) return false
+        val pkt = SrapProtocol.buildPhoneHangup(info.primaryNodeAddress)
+        enqueueGattOp {
+            log("TX CALL HANGUP (${pkt.size}B): ${SrapProtocol.bytesToHex(pkt)}")
             writeCharacteristicNoResp(cc05, pkt)
         }
         return true
