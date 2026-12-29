@@ -20,6 +20,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
@@ -97,8 +99,26 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         tvLog = findViewById(R.id.tvLog)
         scrollLog = findViewById(R.id.scrollLog)
 
-        findViewById<TextView>(R.id.tvBuildFooter).text =
+        val rootLayout = findViewById<View>(R.id.rootLayout)
+        val tvBuildFooter = findViewById<TextView>(R.id.tvBuildFooter)
+        tvBuildFooter.text =
             "v${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_HASH}) • ${BuildConfig.BUILD_TIME}"
+
+        val baseFooterBottom = tvBuildFooter.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { v, windowInsets ->
+            val bars = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(bars.left, 0, bars.right, 0)
+            toolbar.setPadding(toolbar.paddingLeft, bars.top, toolbar.paddingRight, toolbar.paddingBottom)
+            tvBuildFooter.setPadding(
+                tvBuildFooter.paddingLeft,
+                tvBuildFooter.paddingTop,
+                tvBuildFooter.paddingRight,
+                baseFooterBottom + bars.bottom
+            )
+            windowInsets
+        }
 
         setupToolbarMenu()
 
