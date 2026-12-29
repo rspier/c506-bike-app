@@ -202,43 +202,26 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
                 Toast.makeText(this, "Connect to your C506 first", Toast.LENGTH_SHORT).show()
             }
         }
-        findViewById<MaterialButton>(R.id.btnListRides).setOnClickListener {
+        findViewById<MaterialButton>(R.id.btnSyncNewRides).setOnClickListener {
             val started = C506BleManager.requestRideList(SrapProtocol.FILE_TYPE_FIT) { files ->
                 if (isFinishing || isDestroyed) return@requestRideList
-                if (files.isEmpty()) {
-                    Toast.makeText(this, "No rides found on C506", Toast.LENGTH_SHORT).show()
-                    return@requestRideList
-                }
                 val localNames = C506FitDownloader.listDownloadedFileNames(this)
-                val newFiles = files.filter { key ->
-                    !localNames.contains(C506FitDownloader.normalizeFitName(key))
+                val newFiles = C506FitDownloader.sortRidesNewestFirst(
+                    files.filter { key -> !localNames.contains(C506FitDownloader.normalizeFitName(key)) }
+                )
+                if (newFiles.isEmpty()) {
+                    Toast.makeText(this, "All caught up — no new rides", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Syncing ${newFiles.size} new ride(s)...", Toast.LENGTH_SHORT).show()
+                    C506BleManager.downloadRideQueue(newFiles, SrapProtocol.FILE_TYPE_FIT)
                 }
-                val labels = files.map { key ->
-                    val saved = localNames.contains(C506FitDownloader.normalizeFitName(key))
-                    if (saved) "$key  (saved)" else key
-                }.toTypedArray()
-
-                rideListDialog?.dismiss()
-                val builder = AlertDialog.Builder(this)
-                    .setTitle("Download Rides (.fit)")
-                    .setItems(labels) { _, which ->
-                        val name = files[which]
-                        Toast.makeText(this, "Downloading $name...", Toast.LENGTH_SHORT).show()
-                        C506BleManager.downloadRide(name, SrapProtocol.FILE_TYPE_FIT)
-                    }
-                    .setNegativeButton("Close", null)
-                    .setOnDismissListener { rideListDialog = null }
-                if (newFiles.isNotEmpty()) {
-                    builder.setNeutralButton("Download New (${newFiles.size})") { _, _ ->
-                        Toast.makeText(this, "Downloading ${newFiles.size} new ride(s)...", Toast.LENGTH_SHORT).show()
-                        C506BleManager.downloadRideQueue(newFiles, SrapProtocol.FILE_TYPE_FIT)
-                    }
-                }
-                rideListDialog = builder.show()
             }
             if (!started) {
                 Toast.makeText(this, "Connect to your C506 first", Toast.LENGTH_SHORT).show()
             }
+        }
+        findViewById<MaterialButton>(R.id.btnListRides).setOnClickListener {
+            startActivity(Intent(this, RidesActivity::class.java))
         }
 
         findViewById<MaterialButton>(R.id.btnCopyLog).setOnClickListener {
