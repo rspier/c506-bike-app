@@ -49,7 +49,11 @@ class RidesActivity : AppCompatActivity(), C506BleManager.Listener {
     private var remoteFiles: List<String> = emptyList()
     private var localFiles: Map<String, Uri> = emptyMap()
     private var visibleRows: List<RideRow> = emptyList()
+    private var isLoadingRemote = false
     private val selectedKeys = linkedSetOf<String>()
+    private val ioExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "c506-rides-ui-io").apply { isDaemon = true }
+    }
     private lateinit var adapter: RideAdapter
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -104,7 +108,7 @@ class RidesActivity : AppCompatActivity(), C506BleManager.Listener {
         }
 
         btnSelectAll.setOnClickListener {
-            val downloadable = visibleRows.mapNotNull { it.remoteKey }
+            val downloadable = visibleRows.filter { !it.isSaved }.mapNotNull { it.remoteKey }
             if (downloadable.isEmpty()) return@setOnClickListener
             if (selectedKeys.containsAll(downloadable)) {
                 selectedKeys.removeAll(downloadable.toSet())
@@ -133,8 +137,7 @@ class RidesActivity : AppCompatActivity(), C506BleManager.Listener {
 
     override fun onStart() {
         super.onStart()
-        localFiles = C506FitDownloader.listDownloadedFiles(this)
-        rebuildVisibleRows()
+        reloadLocalFiles()
         C506BleManager.addListener(this)
     }
 
@@ -143,26 +146,52 @@ class RidesActivity : AppCompatActivity(), C506BleManager.Listener {
         super.onStop()
     }
 
-    private fun refreshAll() {
-        localFiles = C506FitDownloader.listDownloadedFiles(this)
-        rebuildVisibleRows()
+    override fun onDestroy() {
+        ioExecutor.shutdownNow()
+        super.onDestroy()
+    }
 
-        if (C506BleManager.state != C506BleManager.ConnState.READY) {
+    private fun reloadLocalFiles(onDone: (() -> Unit)? = null) {
+        val ctx = applicationContext
+        ioExecutor.execute {
+            val loaded = C506FitDownloader.listDownloadedFiles(ctx)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                localFiles = loaded
+                rebuildVisibleRows()
+                onDone?.invoke()
+            }
+        }
+    }
+
+    private fun refreshAll() {
+        reloadLocalFiles {
+            if (C506BleManager.state != C506BleManager.ConnState.READY) {
+                isLoadingRemote = false
+                if (visibleRows.isEmpty()) {
+                    tvEmpty.text = "Connect to your C506 to load device rides."
+                    tvEmpty.visibility = View.VISIBLE
+                }
+                return@reloadLocalFiles
+            }
+
+            isLoadingRemote = true
             if (visibleRows.isEmpty()) {
-                tvEmpty.text = "Connect to your C506 to load device rides."
+                tvEmpty.text = "Loading rides from C506..."
                 tvEmpty.visibility = View.VISIBLE
             }
-            return
-        }
 
-        tvEmpty.text = "Loading rides from C506..."
-        if (visibleRows.isEmpty()) tvEmpty.visibility = View.VISIBLE
-
-        C506BleManager.requestRideList(SrapProtocol.FILE_TYPE_FIT) { files ->
-            if (isFinishing || isDestroyed) return@requestRideList
-            remoteFiles = C506FitDownloader.sortRidesNewestFirst(files)
-            localFiles = C506FitDownloader.listDownloadedFiles(this)
-            rebuildVisibleRows()
+            val started = C506BleManager.requestRideList(SrapProtocol.FILE_TYPE_FIT) { files ->
+                if (isFinishing || isDestroyed) return@requestRideList
+                isLoadingRemote = false
+                remoteFiles = C506FitDownloader.sortRidesNewestFirst(files)
+                reloadLocalFiles()
+            }
+            if (!started) {
+                isLoadingRemote = false
+                Toast.makeText(this, "Another transfer is already in progress", Toast.LENGTH_SHORT).show()
+                rebuildVisibleRows()
+            }
         }
     }
 
@@ -190,6 +219,10 @@ class RidesActivity : AppCompatActivity(), C506BleManager.Listener {
             }
         }
 
+        // Prune any selected keys that are now saved locally
+        val savedKeys = byLocalName.values.filter { it.isSaved }.mapNotNull { it.remoteKey }.toSet()
+        selectedKeys.removeAll(savedKeys)
+
         val allRows = byLocalName.values.toList()
         visibleRows = when (filterMode) {
             FilterMode.NEW -> allRows.filter { !it.isSaved }
@@ -198,10 +231,11 @@ class RidesActivity : AppCompatActivity(), C506BleManager.Listener {
         }
 
         if (visibleRows.isEmpty()) {
-            tvEmpty.text = when (filterMode) {
-                FilterMode.NEW -> "All caught up — no new rides to download."
-                FilterMode.SAVED -> "No downloaded rides saved yet."
-                FilterMode.ALL -> "No rides found."
+            tvEmpty.text = when {
+                isLoadingRemote -> "Loading rides from C506..."
+                filterMode == FilterMode.NEW -> "All caught up — no new rides to download."
+                filterMode == FilterMode.SAVED -> "No downloaded rides saved yet."
+                else -> "No rides found."
             }
             tvEmpty.visibility = View.VISIBLE
             listView.visibility = View.GONE
@@ -218,7 +252,7 @@ class RidesActivity : AppCompatActivity(), C506BleManager.Listener {
         val count = selectedKeys.size
         btnDownloadSelected.isEnabled = count > 0
         btnDownloadSelected.text = if (count > 0) "Download ($count)" else "Download"
-        val hasDownloadable = visibleRows.any { it.remoteKey != null }
+        val hasDownloadable = visibleRows.any { !it.isSaved && it.remoteKey != null }
         btnSelectAll.isEnabled = hasDownloadable
     }
 
@@ -263,20 +297,26 @@ class RidesActivity : AppCompatActivity(), C506BleManager.Listener {
         }
     }
 
-    override fun onTransferComplete(label: String, savedUri: Uri?, savedName: String?) {
+    override fun onTransferComplete(label: String, savedUri: Uri?, savedName: String?, isReplay: Boolean) {
         cardProgress.visibility = View.VISIBLE
         btnCancel.visibility = View.GONE
         progressBar.visibility = View.GONE
         tvProgress.text = label
-        localFiles = C506FitDownloader.listDownloadedFiles(this)
-        rebuildVisibleRows()
+        if (!isReplay) reloadLocalFiles()
     }
 
-    override fun onTransferError(error: String) {
+    override fun onTransferError(error: String, isReplay: Boolean) {
         cardProgress.visibility = View.VISIBLE
         btnCancel.visibility = View.GONE
         progressBar.visibility = View.GONE
         tvProgress.text = "Transfer failed: $error"
+    }
+
+    private class ViewHolder(view: View) {
+        val cb: CheckBox = view.findViewById(R.id.cbRideSelect)
+        val tvTitle: TextView = view.findViewById(R.id.tvRideTitle)
+        val tvSub: TextView = view.findViewById(R.id.tvRideSubtitle)
+        val btnAction: MaterialButton = view.findViewById(R.id.btnRideAction)
     }
 
     private inner class RideAdapter : BaseAdapter() {
@@ -285,22 +325,26 @@ class RidesActivity : AppCompatActivity(), C506BleManager.Listener {
         override fun getItemId(position: Int): Long = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val view = convertView ?: LayoutInflater.from(parent.context)
-                .inflate(R.layout.item_ride, parent, false)
+            val view: View
+            val holder: ViewHolder
+            if (convertView == null) {
+                view = LayoutInflater.from(parent.context).inflate(R.layout.item_ride, parent, false)
+                holder = ViewHolder(view)
+                view.tag = holder
+            } else {
+                view = convertView
+                holder = view.tag as ViewHolder
+            }
             val row = getItem(position)
 
-            val cb = view.findViewById<CheckBox>(R.id.cbRideSelect)
-            val tvTitle = view.findViewById<TextView>(R.id.tvRideTitle)
-            val tvSub = view.findViewById<TextView>(R.id.tvRideSubtitle)
-            val btnAction = view.findViewById<MaterialButton>(R.id.btnRideAction)
+            holder.tvTitle.text = row.displayTitle
+            holder.tvSub.text = if (row.isSaved) "Saved • ${row.localFileName}" else row.localFileName
 
-            tvTitle.text = row.displayTitle
-            tvSub.text = if (row.isSaved) "Saved • ${row.localFileName}" else row.localFileName
-
-            cb.setOnCheckedChangeListener(null)
-            cb.visibility = if (row.remoteKey != null && !row.isSaved) View.VISIBLE else View.INVISIBLE
-            cb.isChecked = row.remoteKey != null && selectedKeys.contains(row.remoteKey)
-            cb.setOnCheckedChangeListener { _, isChecked ->
+            holder.cb.setOnCheckedChangeListener(null)
+            holder.cb.visibility = if (row.remoteKey != null && !row.isSaved) View.VISIBLE else View.INVISIBLE
+            holder.cb.contentDescription = "Select ${row.displayTitle}"
+            holder.cb.isChecked = row.remoteKey != null && selectedKeys.contains(row.remoteKey)
+            holder.cb.setOnCheckedChangeListener { _, isChecked ->
                 row.remoteKey?.let { key ->
                     if (isChecked) selectedKeys.add(key) else selectedKeys.remove(key)
                     updateDownloadButton()
@@ -308,11 +352,13 @@ class RidesActivity : AppCompatActivity(), C506BleManager.Listener {
             }
 
             if (row.isSaved) {
-                btnAction.text = "Share"
-                btnAction.setOnClickListener { shareRide(row) }
+                holder.btnAction.text = "Share"
+                holder.btnAction.contentDescription = "Share ${row.displayTitle}"
+                holder.btnAction.setOnClickListener { shareRide(row) }
             } else {
-                btnAction.text = "Get"
-                btnAction.setOnClickListener {
+                holder.btnAction.text = "Get"
+                holder.btnAction.contentDescription = "Download ${row.displayTitle}"
+                holder.btnAction.setOnClickListener {
                     row.remoteKey?.let { key ->
                         if (!C506BleManager.downloadRide(key, SrapProtocol.FILE_TYPE_FIT)) {
                             Toast.makeText(this@RidesActivity, "Connect to your C506 first", Toast.LENGTH_SHORT).show()
