@@ -173,4 +173,15 @@
             android:text="Ready. Grant BT permissions &amp; Notification Access, then tap Scan C506." />
     </ScrollView>
 
+    <TextView
+        android:id="@+id/tvBuildFooter"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:fontFamily="monospace"
+        android:gravity="center"
+        android:textSize="10sp"
+        android:alpha="0.6"
+        android:text="" />
+
 </LinearLayout>

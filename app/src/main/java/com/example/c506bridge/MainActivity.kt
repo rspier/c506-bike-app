@@ -52,6 +52,8 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         tvLog = findViewById(R.id.tvLog)
         scrollLog = findViewById(R.id.scrollLog)
         switchForward = findViewById(R.id.switchForward)
+        findViewById<TextView>(R.id.tvBuildFooter).text =
+            "v${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_HASH}) • ${BuildConfig.BUILD_TIME}"
 
         switchForward.setOnCheckedChangeListener { _, isChecked ->
             C506BleManager.setForwardingEnabled(this, isChecked)
