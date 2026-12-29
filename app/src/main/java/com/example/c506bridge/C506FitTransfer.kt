@@ -235,6 +235,34 @@ class C506FitDownloader(
             return
         }
 
+        if (expectedLen > 0 && bytes.size.toLong() != expectedLen) {
+            sendControl(SrapProtocol.buildFileDoneAck(node, 0x01))
+            sendControl(SrapProtocol.buildSyncEnd(node))
+            onError("Size mismatch: got ${bytes.size} bytes, expected $expectedLen")
+            return
+        }
+
+        val fitCheck = verifyFitCrc16(bytes)
+        if (!fitCheck.valid) {
+            sendControl(SrapProtocol.buildFileDoneAck(node, 0x01))
+            sendControl(SrapProtocol.buildSyncEnd(node))
+            onError("FIT CRC check failed: ${fitCheck.reason}")
+            return
+        }
+
+        val srapCcitt = crc16CcittFalse(bytes)
+        val srapModbus = crc16Modbus(bytes)
+        val srapNote = if (crc != 0) {
+            val match = when (crc) {
+                srapCcitt -> "MATCH: CCITT-FALSE"
+                srapModbus -> "MATCH: MODBUS"
+                else -> "no match (ccitt=0x%04X modbus=0x%04X)".format(srapCcitt, srapModbus)
+            }
+            "device CRC=0x%04X [%s]".format(crc, match)
+        } else {
+            "device CRC=0x0000"
+        }
+
         sendControl(SrapProtocol.buildFileDoneAck(node, 0x00))
         sendControl(SrapProtocol.buildSyncEnd(node))
 
@@ -244,7 +272,7 @@ class C506FitDownloader(
             try {
                 val (savedPath, savedUri) = saveFitToDownloads(safeName, bytes)
                 mainHandler.post {
-                    log("FIT saved: $savedPath (${bytes.size} bytes; expected=$expectedLen, device CRC=0x%04X)".format(crc))
+                    log("FIT saved (CRC OK): $savedPath (${bytes.size} bytes; expected=$expectedLen, $srapNote)")
                     onSaved(savedPath, savedUri, bytes.size)
                 }
             } catch (e: Exception) {
@@ -366,5 +394,95 @@ class C506FitDownloader(
 
         fun sortRidesNewestFirst(fileNames: List<String>): List<String> =
             fileNames.sortedByDescending { extractRideSortKey(it) }
+
+        data class FitCrcResult(val valid: Boolean, val reason: String = "OK")
+
+        private val FIT_CRC_TABLE = intArrayOf(
+            0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00, 0x2800, 0xE401,
+            0xA001, 0x6C00, 0x7800, 0xB401, 0x5000, 0x9C01, 0x8801, 0x4400
+        )
+
+        /**
+         * Standard ANT+/Garmin FIT CRC-16 over bytes[start until endExclusive].
+         */
+        fun fitCrc16(bytes: ByteArray, start: Int = 0, endExclusive: Int = bytes.size): Int {
+            var crc = 0
+            for (i in start until endExclusive) {
+                val b = bytes[i].toInt() and 0xFF
+                var tmp = FIT_CRC_TABLE[crc and 0x0F]
+                crc = (crc ushr 4) and 0x0FFF
+                crc = crc xor tmp xor FIT_CRC_TABLE[b and 0x0F]
+
+                tmp = FIT_CRC_TABLE[crc and 0x0F]
+                crc = (crc ushr 4) and 0x0FFF
+                crc = crc xor tmp xor FIT_CRC_TABLE[(b ushr 4) and 0x0F]
+            }
+            return crc and 0xFFFF
+        }
+
+        /**
+         * Verifies a .fit file's header magic, optional 14-byte header CRC-16, and trailing 2-byte file CRC-16.
+         */
+        fun verifyFitCrc16(bytes: ByteArray): FitCrcResult {
+            if (bytes.size < 14) {
+                return FitCrcResult(false, "file too short (${bytes.size} bytes)")
+            }
+            val headerSize = bytes[0].toInt() and 0xFF
+            if (headerSize != 12 && headerSize != 14) {
+                return FitCrcResult(false, "invalid header size ($headerSize)")
+            }
+            if (bytes.size < headerSize + 2) {
+                return FitCrcResult(false, "truncated FIT file (${bytes.size} bytes)")
+            }
+            val magic = String(bytes, 8, 4, Charsets.US_ASCII)
+            if (magic != ".FIT") {
+                return FitCrcResult(false, "missing .FIT magic header (got '$magic')")
+            }
+            if (headerSize == 14) {
+                val storedHeaderCrc = (bytes[12].toInt() and 0xFF) or ((bytes[13].toInt() and 0xFF) shl 8)
+                // Some encoders leave the 14-byte header CRC as 0x0000; only fail when non-zero and mismatched
+                if (storedHeaderCrc != 0) {
+                    val computedHeaderCrc = fitCrc16(bytes, 0, 12)
+                    if (computedHeaderCrc != storedHeaderCrc) {
+                        return FitCrcResult(
+                            false,
+                            "header CRC mismatch (got 0x%04X, expected 0x%04X)".format(computedHeaderCrc, storedHeaderCrc)
+                        )
+                    }
+                }
+            }
+            val crcOffset = bytes.size - 2
+            val storedFileCrc = (bytes[crcOffset].toInt() and 0xFF) or ((bytes[crcOffset + 1].toInt() and 0xFF) shl 8)
+            val computedFileCrc = fitCrc16(bytes, 0, crcOffset)
+            if (computedFileCrc != storedFileCrc) {
+                return FitCrcResult(
+                    false,
+                    "file CRC mismatch (got 0x%04X, expected 0x%04X)".format(computedFileCrc, storedFileCrc)
+                )
+            }
+            return FitCrcResult(true)
+        }
+
+        fun crc16CcittFalse(data: ByteArray): Int {
+            var crc = 0xFFFF
+            for (b in data) {
+                crc = crc xor ((b.toInt() and 0xFF) shl 8)
+                repeat(8) {
+                    crc = if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x1021) and 0xFFFF else (crc shl 1) and 0xFFFF
+                }
+            }
+            return crc and 0xFFFF
+        }
+
+        fun crc16Modbus(data: ByteArray): Int {
+            var crc = 0xFFFF
+            for (b in data) {
+                crc = crc xor (b.toInt() and 0xFF)
+                repeat(8) {
+                    crc = if ((crc and 0x0001) != 0) (crc ushr 1) xor 0xA001 else crc ushr 1
+                }
+            }
+            return crc and 0xFFFF
+        }
     }
 }
