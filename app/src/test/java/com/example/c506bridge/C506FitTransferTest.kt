@@ -7,9 +7,18 @@ class C506FitTransferTest {
 
     @Test
     fun formatRideDisplayName_parsesCompactAndSeparatedDates() {
-        assertEquals("2026-12-29 14:30", C506FitDownloader.formatRideDisplayName("20261229143045.fit"))
-        assertEquals("2026-12-29 08:15", C506FitDownloader.formatRideDisplayName("ride_2026-12-29_08-15-00.fit"))
+        assertEquals("Dec 29, 2026 • 2:30 PM", C506FitDownloader.formatRideDisplayName("20261229143045.fit"))
+        assertEquals("Dec 29, 2026 • 8:15 AM", C506FitDownloader.formatRideDisplayName("ride_2026-12-29_08-15-00.fit"))
         assertEquals("morning_ride.fit", C506FitDownloader.formatRideDisplayName("morning_ride.fit"))
+    }
+
+    @Test
+    fun formatRideDisplayName_parsesUnixEpochSecondsAndMillis() {
+        val epochSec = 1798554600L // 2026-12-29 14:30:00 UTC
+        val expected = java.text.SimpleDateFormat("MMM d, yyyy • h:mm a", java.util.Locale.getDefault())
+            .format(java.util.Date(epochSec * 1000L))
+        assertEquals(expected, C506FitDownloader.formatRideDisplayName("ride_${epochSec}.fit"))
+        assertEquals(expected, C506FitDownloader.formatRideDisplayName("${epochSec * 1000L}.fit"))
     }
 
     @Test
@@ -25,6 +34,14 @@ class C506FitTransferTest {
             listOf("20261229143000.fit", "20261215120000.fit", "20261201090000.fit"),
             sorted
         )
+    }
+
+    @Test
+    fun crc16Variants_matchStandardCheckValues() {
+        val check = "123456789".toByteArray(Charsets.US_ASCII)
+        assertEquals(0x31C3, C506FitDownloader.crc16Xmodem(check))
+        assertEquals(0xBB3D, C506FitDownloader.crc16Arc(check))
+        assertEquals(0x2189, C506FitDownloader.crc16Kermit(check))
     }
 
     @Test

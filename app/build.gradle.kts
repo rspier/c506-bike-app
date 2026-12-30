@@ -20,8 +20,8 @@ android {
         applicationId = "com.example.c506bridge"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.6.0"
+        versionCode = 8
+        versionName = "0.6.1"
 
         val gitHash = try {
             ProcessBuilder("git", "rev-parse", "--short", "HEAD")

@@ -68,7 +68,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
+    ) { _ ->
         val btOk = hasBlePermissions()
         Toast.makeText(
             this,
@@ -336,7 +336,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         toolbar.menu.findItem(R.id.menu_toggle_log)?.title =
             if (visible) "Hide Debug Log" else "Show Debug Log"
         if (visible) {
-            scrollLog.post { scrollLog.fullScroll(View.FOCUS_DOWN) }
+            scrollLog.post { scrollLog.scrollTo(0, tvLog.bottom) }
         }
     }
 
@@ -435,7 +435,10 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
             tvLog.append("\n$line")
         }
         if (cardDebugLog.visibility == View.VISIBLE) {
-            scrollLog.post { scrollLog.fullScroll(View.FOCUS_DOWN) }
+            val nearBottom = (scrollLog.scrollY + scrollLog.height) >= (tvLog.bottom - 120)
+            if (nearBottom) {
+                scrollLog.post { scrollLog.scrollTo(0, tvLog.bottom) }
+            }
         }
     }
 

@@ -268,11 +268,19 @@ class C506FitDownloader(
 
         val srapCcitt = crc16CcittFalse(bytes)
         val srapModbus = crc16Modbus(bytes)
+        val srapXmodem = crc16Xmodem(bytes)
+        val srapArc = crc16Arc(bytes)
+        val srapKermit = crc16Kermit(bytes)
         val srapNote = if (crc != 0) {
             val match = when (crc) {
                 srapCcitt -> "MATCH: CCITT-FALSE"
                 srapModbus -> "MATCH: MODBUS"
-                else -> "no match (ccitt=0x%04X modbus=0x%04X)".format(srapCcitt, srapModbus)
+                srapXmodem -> "MATCH: XMODEM"
+                srapArc -> "MATCH: ARC"
+                srapKermit -> "MATCH: KERMIT"
+                else -> "no match (ccitt=0x%04X modbus=0x%04X xmodem=0x%04X arc=0x%04X kermit=0x%04X)".format(
+                    srapCcitt, srapModbus, srapXmodem, srapArc, srapKermit
+                )
             }
             "device CRC=0x%04X [%s]".format(crc, match)
         } else {
@@ -404,6 +412,26 @@ class C506FitDownloader(
 
         private val COMPACT_DATE_REGEX = Regex("(\\d{4})(\\d{2})(\\d{2})[_-]?(\\d{2})(\\d{2})(\\d{2})?")
         private val SEP_DATE_REGEX = Regex("(\\d{4})-(\\d{2})-(\\d{2})[_T\\s-](\\d{2})[:\\-_](\\d{2})(?:[:\\-_](\\d{2}))?")
+        private val EPOCH_MILLIS_REGEX = Regex("(?<!\\d)(1[4-9]\\d{11}|2[0-1]\\d{11})(?!\\d)")
+        private val EPOCH_SECS_REGEX = Regex("(?<!\\d)(1[4-9]\\d{8}|2[0-1]\\d{8})(?!\\d)")
+
+        private fun formatHumanDate(year: Int, month: Int, day: Int, hour: Int, minute: Int): String {
+            val cal = java.util.Calendar.getInstance().apply {
+                set(year, month - 1, day, hour, minute, 0)
+                set(java.util.Calendar.MILLISECOND, 0)
+            }
+            return java.text.SimpleDateFormat("MMM d, yyyy • h:mm a", java.util.Locale.getDefault()).format(cal.time)
+        }
+
+        private fun formatEpochMillis(epochMs: Long): String =
+            java.text.SimpleDateFormat("MMM d, yyyy • h:mm a", java.util.Locale.getDefault())
+                .format(java.util.Date(epochMs))
+
+        private fun extractEpochMillis(fileName: String): Long? {
+            EPOCH_MILLIS_REGEX.find(fileName)?.value?.toLongOrNull()?.let { return it }
+            EPOCH_SECS_REGEX.find(fileName)?.value?.toLongOrNull()?.let { return it * 1000L }
+            return null
+        }
 
         fun extractRideSortKey(fileName: String): String {
             SEP_DATE_REGEX.find(fileName)?.let { m ->
@@ -416,6 +444,12 @@ class C506FitDownloader(
                 val s = m.groupValues.getOrNull(6)?.ifEmpty { "00" } ?: "00"
                 return "$y$mo$d$h$mi$s"
             }
+            extractEpochMillis(fileName)?.let { ms ->
+                val fmt = java.text.SimpleDateFormat("yyyyMMddHHmmss", java.util.Locale.US).apply {
+                    timeZone = java.util.TimeZone.getTimeZone("UTC")
+                }
+                return fmt.format(java.util.Date(ms))
+            }
             return fileName
         }
 
@@ -423,7 +457,13 @@ class C506FitDownloader(
             val base = fileName.removeSuffix(".fit").removeSuffix(".FIT")
             SEP_DATE_REGEX.find(base)?.let { m ->
                 val (y, mo, d, h, mi) = m.destructured
-                return "$y-$mo-$d $h:$mi"
+                val moInt = mo.toIntOrNull() ?: 0
+                val dInt = d.toIntOrNull() ?: 0
+                val hInt = h.toIntOrNull() ?: -1
+                val miInt = mi.toIntOrNull() ?: -1
+                if (moInt in 1..12 && dInt in 1..31 && hInt in 0..23 && miInt in 0..59) {
+                    return formatHumanDate(y.toInt(), moInt, dInt, hInt, miInt)
+                }
             }
             COMPACT_DATE_REGEX.find(base)?.let { m ->
                 val (y, mo, d, h, mi) = m.destructured
@@ -432,8 +472,11 @@ class C506FitDownloader(
                 val hInt = h.toIntOrNull() ?: -1
                 val miInt = mi.toIntOrNull() ?: -1
                 if (moInt in 1..12 && dInt in 1..31 && hInt in 0..23 && miInt in 0..59) {
-                    return "$y-$mo-$d $h:$mi"
+                    return formatHumanDate(y.toInt(), moInt, dInt, hInt, miInt)
                 }
+            }
+            extractEpochMillis(base)?.let { ms ->
+                return formatEpochMillis(ms)
             }
             return fileName
         }
@@ -526,6 +569,39 @@ class C506FitDownloader(
                 crc = crc xor (b.toInt() and 0xFF)
                 repeat(8) {
                     crc = if ((crc and 0x0001) != 0) (crc ushr 1) xor 0xA001 else crc ushr 1
+                }
+            }
+            return crc and 0xFFFF
+        }
+
+        fun crc16Xmodem(data: ByteArray): Int {
+            var crc = 0x0000
+            for (b in data) {
+                crc = crc xor ((b.toInt() and 0xFF) shl 8)
+                repeat(8) {
+                    crc = if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x1021) and 0xFFFF else (crc shl 1) and 0xFFFF
+                }
+            }
+            return crc and 0xFFFF
+        }
+
+        fun crc16Arc(data: ByteArray): Int {
+            var crc = 0x0000
+            for (b in data) {
+                crc = crc xor (b.toInt() and 0xFF)
+                repeat(8) {
+                    crc = if ((crc and 0x0001) != 0) (crc ushr 1) xor 0xA001 else crc ushr 1
+                }
+            }
+            return crc and 0xFFFF
+        }
+
+        fun crc16Kermit(data: ByteArray): Int {
+            var crc = 0x0000
+            for (b in data) {
+                crc = crc xor (b.toInt() and 0xFF)
+                repeat(8) {
+                    crc = if ((crc and 0x0001) != 0) (crc ushr 1) xor 0x8408 else crc ushr 1
                 }
             }
             return crc and 0xFFFF
