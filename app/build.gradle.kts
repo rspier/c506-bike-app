@@ -20,19 +20,16 @@ android {
         applicationId = "com.example.c506bridge"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.6.2"
+        versionCode = 10
+        versionName = "0.6.3"
 
         val gitHash = try {
-            ProcessBuilder("git", "rev-parse", "--short", "HEAD")
+            val proc = ProcessBuilder("git", "rev-parse", "--short", "HEAD")
                 .directory(rootDir)
-                .redirectErrorStream(true)
                 .start()
-                .inputStream
-                .bufferedReader()
-                .readText()
-                .trim()
-                .ifEmpty { "unknown" }
+            val out = proc.inputStream.bufferedReader().use { it.readText().trim() }
+            val exit = proc.waitFor()
+            if (exit == 0 && Regex("^[0-9a-f]{7,40}$").matches(out)) out else "unknown"
         } catch (_: Exception) {
             "unknown"
         }

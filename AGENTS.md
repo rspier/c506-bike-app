@@ -28,9 +28,9 @@ Guidelines and project context for coding agents working in `c506-bridge`.
 - **Short notification popup:** Firmware ignores `title` on the short banner and displays the hardcoded origin label (e.g., `OTHER`) plus the truncated `message` body. `NotificationFormatter.kt` prefixes `message` with uppercase sender initials (e.g., `A: ...`, `AS: ...`, max 3 initials).
 - **Origin icons:** Only IDs `1..8` are supported; IDs `> 8` fall back to the same `Other` icon/banner.
 - **No emoji font:** Emoji glyphs do not render on the C506 (confirmed via raw UTF-8 test); `SrapProtocol.sanitizeForDevice` strips them by default.
-- **Android 15 edge-to-edge:** `targetSdk = 35` enforces edge-to-edge. Keep the `WindowInsetsCompat` listener on `rootLayout` in `MainActivity.kt` and `wrap_content` + `minHeight="?attr/actionBarSize"` on the `MaterialToolbar`.
+- **FIT download & SRAP CRC:** `.fit` downloads work directly with `SyncStart` + `ReadFileInfo` (no `SRAPTransformStartCommand` needed). The `FileInfo` CRC is **CRC-16/XMODEM** (poly `0x1021`, init `0x0000`, refin/refout `false`, xorout `0x0000`), verified on hardware alongside standard FIT CRC-16. BLE 2M PHY (`tx=2M rx=2M`) works on C506.
+- **Android 15 edge-to-edge:** `targetSdk = 35` enforces edge-to-edge. Keep `enableEdgeToEdge()`, the `WindowInsetsCompat` listener compensating `toolbar.minimumHeight` and `paddingTop`, and `wrap_content` + `minHeight="?attr/actionBarSize"` on the `MaterialToolbar`.
 
 ## Known Open Items / Future Work
-- **AGNSS:** See `docs/agnss_future_work.md`. No public unauthenticated Allystar `.bin` URL exists; `tools/fetch_agnss.py` handles external fetching without hardcoded keys.
-- **FIT download & AGNSS upload:** Verify on hardware whether `.fit` download needs `SRAPTransformStartCommand` (`0x24`, `control=1`) before `ReadFileInfo`, and confirm exact `libcrc.so` CRC-16 polynomial if the C506 rejects AGNSS `WriteFileInfo`.
+- **AGNSS:** See `docs/agnss_future_work.md`. No public unauthenticated Allystar `.bin` URL exists; `tools/fetch_agnss.py` handles external fetching without hardcoded keys. AGNSS upload uses the confirmed CRC-16/XMODEM checksum; verify end-to-end upload with a real `.bin` file.
 - **Protocol reference:** `docs/c506_srap_protocol.md`.

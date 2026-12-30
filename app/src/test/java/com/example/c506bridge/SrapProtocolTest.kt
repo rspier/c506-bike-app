@@ -98,4 +98,119 @@ class SrapProtocolTest {
         // ATT write-without-response payload limit is MTU - 3 = 20 bytes
         assertTrue(pkt.size <= 20)
     }
+
+    @Test
+    fun buildNotification_reservesMessageBytesAtMinimumMtu() {
+        val pkt = SrapProtocol.buildNotification(
+            nodeAddress = 0x01,
+            mtu = 23,
+            origin = SrapProtocol.ORIGIN_OTHER,
+            title = "Very Long Notification Title",
+            message = "A: Hello world"
+        )
+        assertTrue(pkt.size <= 20)
+        val titleLen = pkt[6].toInt() and 0xFF
+        val msgLen = pkt[7 + titleLen].toInt() and 0xFF
+        assertTrue("Expected message field to be non-empty at MTU=23", msgLen > 0)
+        assertEquals(0, titleLen)
+    }
+
+    @Test
+    fun truncateUtf8_avoidsBareEllipsisOnTightMultiByteBudget() {
+        // Each CJK char is 3 UTF-8 bytes; maxBytes=4 would leave 1 byte before "..." -> must fill without ellipsis
+        val out = SrapProtocol.truncateUtf8("你好世界", 4, addEllipsis = true)
+        assertTrue(out.size <= 4)
+        assertEquals("你", String(out, StandardCharsets.UTF_8))
+    }
+
+    @Test
+    fun sanitizeForDevice_stripsBmpEmojiAndBidiMarks() {
+        val cleaned = SrapProtocol.sanitizeForDevice("Call \u202A+1 555\u200E ⌚⭐ done")
+        assertEquals("Call +1 555 done", cleaned)
+    }
+
+    @Test
+    fun parseFileListFrame_handlesMultipleNamesAndShortPackets() {
+        assertEquals(null, SrapProtocol.parseFileListFrame(ByteArray(8)))
+        val payload = "a.fit\u0000b.fit\u0000".toByteArray(StandardCharsets.UTF_8)
+        val pkt = ByteBuffer.allocate(9 + payload.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put(0x81.toByte())
+            put(SrapProtocol.FN_RESPONSE)
+            put(SrapProtocol.RES_SYSTEM)
+            put(SrapProtocol.PAGE_FILE_LIST_GET)
+            put(SrapProtocol.FILE_TYPE_FIT)
+            putShort(4) // totalFiles
+            put(2)      // totalFrames
+            put(1)      // frameIndex
+            put(payload)
+        }.array()
+        val frame = SrapProtocol.parseFileListFrame(pkt)
+        assertNotNull(frame)
+        assertEquals(SrapProtocol.FILE_TYPE_FIT.toInt(), frame!!.fileType)
+        assertEquals(4, frame.totalFiles)
+        assertEquals(2, frame.totalFrames)
+        assertEquals(1, frame.frameIndex)
+        assertEquals(listOf("a.fit", "b.fit"), frame.fileNames)
+    }
+
+    @Test
+    fun parseFileInfoResponse_decodesUnsignedFieldsAndRejectsShortPackets() {
+        assertEquals(null, SrapProtocol.parseFileInfoResponse(ByteArray(18)))
+        val name = "ride.fit".toByteArray(StandardCharsets.UTF_8)
+        val pkt = ByteBuffer.allocate(19 + name.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put(0x81.toByte())
+            put(SrapProtocol.FN_RESPONSE)
+            put(SrapProtocol.RES_SYSTEM)
+            put(SrapProtocol.PAGE_COMMON_FILE_INFO)
+            put(SrapProtocol.FILE_TYPE_FIT)
+            put(0x12.toByte()) // direction=0x10, responseType=0x02
+            put(10.toByte())   // sendPackageNumber
+            put(0.toByte())    // errorCode
+            put(ByteArray(3))  // reserved
+            putInt(0x8000_0001.toInt()) // unsigned fileLen > Int.MAX_VALUE
+            putShort(0x8002.toShort())  // unsigned totalPackages
+            putShort(0xBEEF.toShort())  // unsigned crc
+            put(name)
+        }.array()
+        val info = SrapProtocol.parseFileInfoResponse(pkt)
+        assertNotNull(info)
+        assertEquals(0x8000_0001L, info!!.fileLength)
+        assertEquals(0x8002, info.totalPackages)
+        assertEquals(0xBEEF, info.crc)
+        assertEquals(0x02, info.responseType)
+        assertEquals(0x10, info.direction)
+        assertEquals("ride.fit", info.fileName)
+    }
+
+    @Test
+    fun fileTransferBuilders_encodeExpectedHeadersAndFields() {
+        val tc = SrapProtocol.buildTransformControl(0x01, SrapProtocol.TRANSFORM_START, listOf("r1.fit"), totalFiles = 1, currentPos = 0)
+        assertEquals(SrapProtocol.PAGE_FILE_TRANSFORM_CONTROL, tc[3])
+        assertEquals(SrapProtocol.TRANSFORM_START, tc[4])
+        assertEquals(1.toByte(), tc[9])
+
+        val readInfo = SrapProtocol.buildReadFileInfo(0x01, SrapProtocol.FILE_TYPE_FIT, "r1.fit".toByteArray(StandardCharsets.UTF_8))
+        assertEquals(SrapProtocol.FN_READ, readInfo[1])
+        assertEquals(SrapProtocol.PAGE_COMMON_FILE_INFO, readInfo[3])
+        assertEquals(0x10.toByte(), readInfo[5])
+
+        val writeInfo = SrapProtocol.buildWriteFileInfo(0x01, SrapProtocol.FILE_TYPE_OFFLINE_AGNSS, 1024L, 5, 0x31C3, "a.bin")
+        assertEquals(SrapProtocol.FN_WRITE, writeInfo[1])
+        assertEquals(SrapProtocol.PAGE_COMMON_FILE_INFO, writeInfo[3])
+        val wb = ByteBuffer.wrap(writeInfo).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(1024, wb.getInt(11))
+        assertEquals(5, wb.getShort(15).toInt() and 0xFFFF)
+        assertEquals(0x31C3, wb.getShort(17).toInt() and 0xFFFF)
+
+        val dataPkt = SrapProtocol.buildFilePacketData(0x01, 7, byteArrayOf(1, 2, 3))
+        val parsed = SrapProtocol.parseFilePacket(dataPkt)
+        assertNotNull(parsed)
+        assertEquals(7, parsed!!.index)
+        assertArrayEquals(byteArrayOf(1, 2, 3), parsed.payload)
+
+        val ack = SrapProtocol.buildFileDoneAck(0x01, 0x20)
+        assertEquals(9, ack.size)
+        assertEquals(SrapProtocol.PAGE_COMMON_FILE, ack[3])
+        assertEquals(0x20.toByte(), ack[8])
+    }
 }

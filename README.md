@@ -1,36 +1,36 @@
-# C506 Bridge (Offline Proof of Concept)
+# C506 Bridge
 
-Minimal standalone Android app that talks directly to a **Magene C506** bike computer over BLE using the **SRAP** protocol — with **no `INTERNET` permission**, no cloud account, and no notification logging.
+Standalone, **100% offline** Android companion app for the **Magene C506** bike computer using the proprietary **SRAP** BLE protocol — with **no `INTERNET` permission**, no cloud account, no analytics, and no notification logging.
 
-## What's Included
-- **`SrapProtocol.kt`**: Pure Kotlin SRAP packet codec covering:
-  - GATT UUIDs (`8CE5CC01` service, `CC05` control, `CC06` bulk data, `CC07` relay)
-  - Handshake (`PAGE_ID_1_NODE_BASIC_INFO` → `primaryNodeAddress` + FW version)
-  - App notification / SMS forwarding (`PAGE_ID_44_NOTIFICATION`) with UTF-8-safe truncation
-  - Incoming call & hangup packet builders
-  - Time & timezone sync (`PAGE_ID_E1`, sub-index `4` / `5`)
-  - Ride file list (`PAGE_ID_42`, `fileType=4` / `9`), transfer control (`0x24`), file info (`0x25`), and packet framing (`0x26`) for both ride download and Allystar AGNSS (`fileType=8`) upload
-- **`C506BleManager.kt`**: BLE scanner, serial GATT operation queue, MTU negotiation, handshake, packet sender, and live hex diagnostic log.
-- **`C506NotificationListenerService.kt`**: Android `NotificationListenerService` forwarding directly to `C506BleManager`.
-- **`MainActivity.kt`**: Single-screen UI with BT permission button, Notification Access shortcut, Scan/Connect, Forwarding toggle, **Test Notify**, **Sync Time**, **List Rides**, and scrollable hex log.
+## Features (v0.6.x)
+- **BLE transport & handshake (`SrapProtocol.kt`, `C506BleManager.kt`):**
+  - GATT service `8CE5CC01-0A4D-11E9-AB14-D663BD873D93` (`CC05` control, `CC06` bulk data)
+  - Typed, main-thread-serialized GATT operation queue with MTU negotiation (up to 512) and BLE 2M PHY during transfers
+  - Low-power connection interval while idle relaying notifications
+- **Background reliability (`C506ForegroundService.kt`):**
+  - Android 12–15 `connectedDevice` foreground service with hybrid reconnect (`5s`, `15s` active backoff, then passive `autoConnect = true`) and a 20-minute deep-sleep-safe `AlarmManager` cutoff
+- **Rich notifications & incoming calls (`C506NotificationListenerService.kt`, `NotificationFormatter.kt`):**
+  - Supports `MessagingStyle` (including API 28+ `sender_person`, skipping self-authored inline replies), `InboxStyle`, `BigTextStyle`, and `CallStyle` incoming/ongoing/screening transitions
+  - Emoji & BiDi sanitization, uppercase sender initials (e.g., `A: ...`) for the C506 short popup banner, SHA-256-hashed dedup cache, and 2s per-app throttling
+  - Searchable **Choose Apps** dialog (`ChooseAppsDialog.kt`) with async icon loading and batch **All / None** toggles
+- **Ride downloads (`C506FitTransfer.kt`, `RidesActivity.kt`):**
+  - Dedicated **Rides** screen with `New` / `Saved` / `All` filter chips, human-readable timestamps (local 12h/24h format), multi-select batch download, one-tap **Sync New Rides**, and per-ride **Share**
+  - Dual checksum verification: standard ANT+/Garmin **FIT CRC-16** and hardware-verified **CRC-16/XMODEM** (`0x1021`, init `0x0000`)
+  - Saves to `Downloads/C506Bridge/` on Android 10+ (`MediaStore`) or app external Downloads via `FileProvider` on API 26–28
+- **Offline AGNSS upload (`C506AgnssUploader.kt`):**
+  - Local file picker upload for Allystar ephemeris binaries (`fileType = 8`) with paced chunk writes, MTU clamping, and CRC-16/XMODEM
+  - See [docs/agnss_future_work.md](docs/agnss_future_work.md) and `tools/fetch_agnss.py` for fetching binaries externally without hardcoded keys
+- **Time & timezone sync (`PAGE_ID_E1`, sub-index `4` / `5`)** with optional auto-sync on connect
+- **UI & privacy:** Material 3 light/dark themes, Android 15 edge-to-edge support, collapsible debug log with copy-marked-sensitive clipboard, and cloud-backup / D2D transfer exclusion
 
 ## Build & Install
 ```bash
 cd c506-bridge
-gradle assembleDebug
+gradle testDebugUnitTest assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## First-Time Usage on Phone
-1. Ensure the C506 is powered on (and **not** actively held by OnelapFit in the background — revoke Notification Access / force-stop OnelapFit if needed).
-2. Open **C506 Bridge** → tap **BT Permissions** → tap **Notif Access** and enable *C506 Bridge Notifications*.
-3. Tap **Scan C506** and connect.
-4. Once status shows `Connected • addr=0x.. • FW .. • MTU ..`, tap **Test Notify** to confirm it pops up on the C506 screen!
-5. Tap **List Rides** to inspect the raw `PAGE_ID_42` response in the live log.
-
-## Next Steps Beyond PoC
-- Wire full `.fit` download state machine (`TransformStart` → `FileInfo(Read)` → `CC06` packet reassembly → CRC verification → save to Downloads / share).
-- Verify exact CRC-16 parameters against a captured transfer (or `libcrc.so`).
-- Add a foreground service notification for reliable background forwarding on Android 12+.
-- Add local file picker for uploading Allystar AGNSS ephemeris (`fileType=8`) over `CC06`.
-- See [docs/agnss_future_work.md](docs/agnss_future_work.md) for notes on alternate AGNSS data sources and the feasibility of an independent Allystar binary converter.
+## Protocol & Development Docs
+- Protocol specification: [docs/c506_srap_protocol.md](docs/c506_srap_protocol.md)
+- AGNSS future work: [docs/agnss_future_work.md](docs/agnss_future_work.md)
+- Agent/repo guidelines: [AGENTS.md](AGENTS.md)

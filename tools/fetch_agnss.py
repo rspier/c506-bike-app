@@ -40,6 +40,16 @@ def build_signed_url(params: dict[str, str], api_key: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, encoded_query, ""))
 
 
+MAX_AGNSS_BYTES = 10 * 1024 * 1024
+
+
+class _NoDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.full_url.lower().startswith("https://") and newurl.lower().startswith("http://"):
+            raise ValueError(f"Refusing insecure HTTPS -> HTTP redirect to {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fetch Magene C506 Allystar AGNSS ephemeris binary")
     ap.add_argument("--sn", default="", help="Device serial number")
@@ -71,7 +81,7 @@ def main() -> int:
 
     url = build_signed_url(params, api_key)
     req = urllib.request.Request(url, method="GET")
-    req.add_header("Accept", "application/json")
+    req.add_header("Accept", "application/octet-stream, */*")
     req.add_header("App-Name", "onelapfit")
     req.add_header("Platform", "44")
     if token := os.environ.get("ONELAP_TOKEN", "").strip():
@@ -79,8 +89,28 @@ def main() -> int:
     if region := os.environ.get("ONELAP_REGION", "").strip():
         req.add_header("Onelap-Region", region)
 
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = resp.read()
+    opener = urllib.request.build_opener(_NoDowngradeRedirectHandler())
+    with opener.open(req, timeout=30) as resp:
+        if resp.status != 200:
+            print(f"Error: unexpected HTTP status {resp.status}", file=sys.stderr)
+            return 1
+        content_type = (resp.headers.get("Content-Type") or "").lower()
+        if "json" in content_type or "html" in content_type or "text/" in content_type:
+            print(f"Error: server returned non-binary Content-Type: {content_type}", file=sys.stderr)
+            return 1
+        data = resp.read(MAX_AGNSS_BYTES + 1)
+
+    if not data:
+        print("Error: received empty response body", file=sys.stderr)
+        return 1
+    if len(data) > MAX_AGNSS_BYTES:
+        print(f"Error: response exceeds {MAX_AGNSS_BYTES} byte safety limit", file=sys.stderr)
+        return 1
+    head = data.lstrip()[:1]
+    if head in (b"{", b"<"):
+        print("Error: response looks like JSON/HTML error payload, refusing to save .bin", file=sys.stderr)
+        return 1
+
     with open(args.out, "wb") as f:
         f.write(data)
     print(f"Saved {len(data)} bytes to {args.out}")

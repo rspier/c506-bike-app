@@ -35,7 +35,7 @@ There is **no public, unauthenticated drop-in URL** for the Allystar binary `.bi
 3. **Multi-day predicted orbits (hard):**
    Offline AGNSS files typically cover 3–14 days. Generating multi-day predictions requires an orbit propagator (gravity harmonics, solar radiation pressure, lunar/solar perturbations, clock drift), or downloading public predicted SP3/orbit products and fitting Keplerian elements per time window.
 4. **Validation on the C506:**
-   Any outer file header and the exact `libcrc.so` CRC-16 polynomial used by SRAP `WriteFileInfo` must match what the C506 expects, and improvement in time-to-first-fix (TTFF) should be verified on hardware.
+   Any outer file header must match what the C506 expects (SRAP `WriteFileInfo` uses hardware-verified **CRC-16/XMODEM**, poly `0x1021`, init `0x0000`), and improvement in time-to-first-fix (TTFF) should be verified on hardware.
 
 ## Practical Options
 1. **Skip AGNSS:** It only reduces cold-start TTFF by ~20–30 seconds outdoors and is not required for riding, routing, or GPS accuracy.
