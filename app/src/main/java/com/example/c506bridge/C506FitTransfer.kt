@@ -10,6 +10,13 @@ import android.provider.MediaStore
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.time.DateTimeException
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
@@ -18,18 +25,25 @@ import java.util.concurrent.Executors
  * All state mutations run on mainHandler; disk I/O runs on a background executor.
  */
 class C506FitDownloader(
-    private val context: Context,
+    private val context: Context?,
     private val log: (String) -> Unit,
     private val sendControl: (ByteArray) -> Boolean,
     private val onProgress: (label: String, current: Int, total: Int) -> Unit = { _, _, _ -> },
     private val onSaved: (path: String, uri: android.net.Uri?, sizeBytes: Int) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val postMain: (() -> Unit) -> Unit = { block -> defaultMainHandler.post(block) },
+    private val postDelayed: (Runnable, Long) -> Unit = { r, ms -> defaultMainHandler.postDelayed(r, ms) },
+    private val cancelDelayed: (Runnable) -> Unit = { r -> defaultMainHandler.removeCallbacks(r) },
+    private val nowMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
+    private val runIo: (() -> Unit) -> Unit = { block -> defaultIoExecutor.execute(block) }
 ) {
     private enum class Phase { IDLE, AWAIT_LIST, AWAIT_INFO, RECEIVING, SAVING }
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "c506-fit-io").apply { isDaemon = true }
+    private val defaultMainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val defaultIoExecutor by lazy {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "c506-fit-io").apply { isDaemon = true }
+        }
     }
 
     private var phase = Phase.IDLE
@@ -45,9 +59,13 @@ class C506FitDownloader(
     private var expectedCrc: Int = 0
     private var chunks: Array<ByteArray?> = emptyArray()
     private var receivedCount: Int = 0
+    private var receivedBytes: Long = 0L
     private var timeoutRunnable: Runnable? = null
 
     val isBusy: Boolean get() = phase != Phase.IDLE
+    val isSaving: Boolean get() = phase == Phase.SAVING
+    val isListing: Boolean get() = phase == Phase.AWAIT_LIST
+    val isBleTransferActive: Boolean get() = phase == Phase.AWAIT_INFO || phase == Phase.RECEIVING
 
     private fun armTimeout(timeoutMs: Long = TRANSFER_TIMEOUT_MS) {
         clearTimeout()
@@ -59,11 +77,11 @@ class C506FitDownloader(
             onError("Transfer timed out ($stuckPhase)")
         }
         timeoutRunnable = r
-        mainHandler.postDelayed(r, timeoutMs)
+        postDelayed(r, timeoutMs)
     }
 
     private fun clearTimeout() {
-        timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        timeoutRunnable?.let { cancelDelayed(it) }
         timeoutRunnable = null
     }
 
@@ -87,6 +105,8 @@ class C506FitDownloader(
         log("TX FILE_LIST(type=$fileType): ${SrapProtocol.bytesToHex(pkt)}")
         if (!sendControl(pkt)) {
             clearTimeout()
+            listCallback = null
+            listFramesByIndex.clear()
             phase = Phase.IDLE
             onError("Failed to send FileList request")
         }
@@ -105,6 +125,7 @@ class C506FitDownloader(
         expectedCrc = 0
         chunks = emptyArray()
         receivedCount = 0
+        receivedBytes = 0L
         transferGen++
         phase = Phase.AWAIT_INFO
         armTimeout()
@@ -130,6 +151,8 @@ class C506FitDownloader(
         listCallback = null
         listFramesByIndex.clear()
         chunks = emptyArray()
+        receivedCount = 0
+        receivedBytes = 0L
     }
 
     /** Returns true if this packet was consumed by the downloader. */
@@ -177,13 +200,18 @@ class C506FitDownloader(
     private fun handleFileInfo(data: ByteArray): Boolean {
         if (phase != Phase.AWAIT_INFO) return false
         val info = SrapProtocol.parseFileInfoResponse(data) ?: return false
-        if (info.errorCode != 0 || info.fileLength <= 0 || info.totalPackages <= 0) {
+        if (info.errorCode != 0 || info.fileLength <= 0 || info.fileLength > MAX_FIT_FILE_BYTES || info.totalPackages <= 0) {
             clearTimeout()
-            log("FILE_INFO error: err=${info.errorCode} len=${info.fileLength} pkgs=${info.totalPackages}")
+            log("FILE_INFO rejected: err=${info.errorCode} len=${info.fileLength} pkgs=${info.totalPackages}")
             sendControl(SrapProtocol.buildFileDoneAck(nodeAddress, 0x01))
             sendControl(SrapProtocol.buildSyncEnd(nodeAddress))
             phase = Phase.IDLE
-            onError("FileInfo error (code=${info.errorCode}, len=${info.fileLength}, pkgs=${info.totalPackages})")
+            val msg = if (info.fileLength > MAX_FIT_FILE_BYTES) {
+                "FIT file too large (${info.fileLength} bytes exceeds ${MAX_FIT_FILE_BYTES / (1024 * 1024)} MB cap)"
+            } else {
+                "FileInfo error (code=${info.errorCode}, len=${info.fileLength}, pkgs=${info.totalPackages})"
+            }
+            onError(msg)
             return true
         }
         expectedLength = info.fileLength
@@ -191,6 +219,7 @@ class C506FitDownloader(
         expectedCrc = info.crc
         chunks = arrayOfNulls(expectedPackages)
         receivedCount = 0
+        receivedBytes = 0L
         phase = Phase.RECEIVING
         armTimeout()
         log("FIT metadata: name=$currentKey len=$expectedLength bytes, pkgs=$expectedPackages, crc=0x%04X".format(expectedCrc))
@@ -208,15 +237,30 @@ class C506FitDownloader(
             log("Ignoring truncated FIT packet idx=${pkt.index}: got ${pkt.payload.size}/${pkt.dataLength}B")
             return true
         }
-        armTimeout()
         if (chunks[idx0] == null) {
+            val nextBytes = receivedBytes + pkt.payload.size.toLong()
+            if (nextBytes > expectedLength || nextBytes > MAX_FIT_FILE_BYTES) {
+                clearTimeout()
+                val node = nodeAddress
+                phase = Phase.IDLE
+                chunks = emptyArray()
+                receivedCount = 0
+                receivedBytes = 0L
+                sendControl(SrapProtocol.buildFileDoneAck(node, 0x01))
+                sendControl(SrapProtocol.buildSyncEnd(node))
+                onError("FIT file exceeded expected size ($nextBytes > $expectedLength bytes)")
+                return true
+            }
             chunks[idx0] = pkt.payload
             receivedCount++
+            receivedBytes = nextBytes
         }
-        val nowMs = android.os.SystemClock.elapsedRealtime()
-        if (receivedCount == 1 || receivedCount >= expectedPackages || (nowMs - lastProgressEmitMs) >= 100L) {
-            lastProgressEmitMs = nowMs
-            onProgress("Downloading ${C506FitDownloader.formatRideDisplayName(currentKey)}", receivedCount, expectedPackages)
+        armTimeout()
+        val now = nowMs()
+        if (receivedCount == 1 || receivedCount >= expectedPackages || (now - lastProgressEmitMs) >= 100L) {
+            lastProgressEmitMs = now
+            val display = context?.let { formatRideDisplayName(it, currentKey) } ?: formatRideDisplayName(currentKey)
+            onProgress("Downloading $display", receivedCount, expectedPackages)
         }
         if (receivedCount % 10 == 0 || receivedCount == expectedPackages) {
             log("FIT progress: $receivedCount / $expectedPackages packets (last idx=${pkt.index})")
@@ -229,7 +273,8 @@ class C506FitDownloader(
 
     private fun finishDownload() {
         clearTimeout()
-        val out = ByteArrayOutputStream(expectedLength.toInt().coerceAtLeast(0))
+        val safeCap = expectedLength.coerceIn(0L, MAX_FIT_FILE_BYTES).toInt()
+        val out = ByteArrayOutputStream(safeCap)
         var missing = 0
         for (c in chunks) {
             if (c != null) out.write(c) else missing++
@@ -240,6 +285,8 @@ class C506FitDownloader(
         val crc = expectedCrc
         val node = nodeAddress
         chunks = emptyArray()
+        receivedCount = 0
+        receivedBytes = 0L
 
         if (missing > 0) {
             phase = Phase.IDLE
@@ -287,18 +334,18 @@ class C506FitDownloader(
         val saveGen = transferGen
         phase = Phase.SAVING
 
-        ioExecutor.execute {
+        runIo {
             try {
                 val (savedPath, savedUri) = saveFitToDownloads(safeName, bytes)
-                mainHandler.post {
-                    if (saveGen != transferGen) return@post
+                postMain {
+                    if (saveGen != transferGen) return@postMain
                     phase = Phase.IDLE
                     log("FIT saved (CRC OK): $savedPath (${bytes.size} bytes; expected=$expectedLen, $srapNote)")
                     onSaved(savedPath, savedUri, bytes.size)
                 }
             } catch (e: Exception) {
-                mainHandler.post {
-                    if (saveGen != transferGen) return@post
+                postMain {
+                    if (saveGen != transferGen) return@postMain
                     phase = Phase.IDLE
                     onError("Failed to save FIT file '$safeName': ${e.message}")
                 }
@@ -307,12 +354,24 @@ class C506FitDownloader(
     }
 
     private fun saveFitToDownloads(fileName: String, bytes: ByteArray): Pair<String, android.net.Uri?> {
+        val ctx = context ?: throw IllegalStateException("Storage context unavailable")
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = context.contentResolver
+            val resolver = ctx.contentResolver
+            val relPath = "${Environment.DIRECTORY_DOWNLOADS}/C506Bridge"
+            val relPathSlash = "$relPath/"
+            // Remove any prior app-owned copy with the same name so MediaStore doesn't create "ride (1).fit"
+            try {
+                resolver.delete(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    "${MediaStore.Downloads.DISPLAY_NAME} = ? AND ${MediaStore.Downloads.RELATIVE_PATH} IN (?, ?)",
+                    arrayOf(fileName, relPathSlash, relPath)
+                )
+            } catch (_: Exception) {
+            }
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                 put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/C506Bridge")
+                put(MediaStore.Downloads.RELATIVE_PATH, relPath)
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -326,28 +385,80 @@ class C506FitDownloader(
                 try { resolver.delete(uri, null, null) } catch (_: Exception) {}
                 throw e
             }
-            "Downloads/C506Bridge/$fileName" to uri
+            val actualName = try {
+                resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            } catch (_: Exception) {
+                null
+            } ?: fileName
+            "Downloads/C506Bridge/$actualName" to uri
         } else {
-            val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "C506Bridge")
-            dir.mkdirs()
-            val file = File(dir, fileName)
-            FileOutputStream(file).use { it.write(bytes) }
+            val extDownloads = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?: throw IOException("External storage unavailable")
+            val dir = File(extDownloads, "C506Bridge")
+            if (!dir.exists() && !dir.mkdirs()) {
+                throw IOException("Failed to create downloads directory")
+            }
+            val target = File(dir, fileName)
+            val canonDir = dir.canonicalFile
+            if (target.canonicalFile.parentFile != canonDir) {
+                throw IOException("Invalid output path")
+            }
+            val tmp = File(dir, "$fileName.tmp")
+            if (tmp.canonicalFile.parentFile != canonDir) {
+                throw IOException("Invalid temporary output path")
+            }
+            try {
+                FileOutputStream(tmp).use { it.write(bytes) }
+                if (!tmp.renameTo(target)) {
+                    if (target.exists() && !target.delete()) {
+                        throw IOException("Failed to replace existing file")
+                    }
+                    if (!tmp.renameTo(target)) {
+                        throw IOException("Failed to finalize downloaded file")
+                    }
+                }
+            } catch (e: Exception) {
+                tmp.delete()
+                throw e
+            }
             val uri = androidx.core.content.FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                file
+                ctx,
+                "${ctx.packageName}.fileprovider",
+                target
             )
-            file.absolutePath to uri
+            target.absolutePath to uri
         }
     }
 
     companion object {
         private const val TRANSFER_TIMEOUT_MS = 10_000L
+        const val MAX_FIT_FILE_BYTES = 25L * 1024L * 1024L
+        private const val MAX_FIT_STEM_LENGTH = 116
+
+        private val CONTROL_OR_BIDI_REGEX = Regex("[\\u0000-\\u001F\\u007F\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
+        private val UNSAFE_FILENAME_CHAR_REGEX = Regex("[^A-Za-z0-9._-]")
 
         fun normalizeFitName(key: String): String {
-            val rawName = key.ifBlank { "ride_${System.currentTimeMillis()}.fit" }
-                .let { if (it.endsWith(".fit", ignoreCase = true)) it else "$it.fit" }
-            return File(rawName).name
+            val cleanedKey = key
+                .replace('\\', '/')
+                .substringAfterLast('/')
+                .replace(CONTROL_OR_BIDI_REGEX, "")
+            val withoutExt = if (cleanedKey.endsWith(".fit", ignoreCase = true)) {
+                cleanedKey.dropLast(4)
+            } else {
+                cleanedKey
+            }
+            val sanitizedStem = withoutExt
+                .replace(UNSAFE_FILENAME_CHAR_REGEX, "_")
+                .trimStart('.', ' ')
+                .trimEnd('.', ' ')
+                .take(MAX_FIT_STEM_LENGTH)
+                .trimEnd('.', ' ')
+            val hasAlnum = sanitizedStem.any { it.isLetterOrDigit() }
+            val stem = if (hasAlnum) sanitizedStem else "ride_${System.currentTimeMillis()}"
+            return "$stem.fit"
         }
 
         fun listDownloadedFileNames(context: Context): Set<String> =
@@ -357,12 +468,13 @@ class C506FitDownloader(
             val map = linkedMapOf<String, android.net.Uri>()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
+                    val relPath = "${Environment.DIRECTORY_DOWNLOADS}/C506Bridge"
                     val projection = arrayOf(
                         MediaStore.Downloads._ID,
                         MediaStore.Downloads.DISPLAY_NAME
                     )
-                    val selection = "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?"
-                    val args = arrayOf("%C506Bridge%")
+                    val selection = "${MediaStore.Downloads.RELATIVE_PATH} IN (?, ?)"
+                    val args = arrayOf("$relPath/", relPath)
                     context.contentResolver.query(
                         MediaStore.Downloads.EXTERNAL_CONTENT_URI,
                         projection,
@@ -376,6 +488,7 @@ class C506FitDownloader(
                             if (idCol >= 0 && nameCol >= 0) {
                                 val id = cursor.getLong(idCol)
                                 val name = cursor.getString(nameCol) ?: continue
+                                if (!name.endsWith(".fit", ignoreCase = true)) continue
                                 val uri = android.content.ContentUris.withAppendedId(
                                     MediaStore.Downloads.EXTERNAL_CONTENT_URI,
                                     id
@@ -387,8 +500,10 @@ class C506FitDownloader(
                 } catch (_: Exception) {
                 }
             } else {
-                val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "C506Bridge")
+                val extDownloads = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return emptyMap()
+                val dir = File(extDownloads, "C506Bridge")
                 dir.listFiles()?.forEach { file ->
+                    if (!file.isFile || !file.name.endsWith(".fit", ignoreCase = true)) return@forEach
                     try {
                         val uri = androidx.core.content.FileProvider.getUriForFile(
                             context,
@@ -403,79 +518,94 @@ class C506FitDownloader(
             return map
         }
 
-        private val COMPACT_DATE_REGEX = Regex("(\\d{4})(\\d{2})(\\d{2})[_-]?(\\d{2})(\\d{2})(\\d{2})?")
-        private val SEP_DATE_REGEX = Regex("(\\d{4})-(\\d{2})-(\\d{2})[_T\\s-](\\d{2})[:\\-_](\\d{2})(?:[:\\-_](\\d{2}))?")
+        private val SEP_DATE_REGEX = Regex("(?<!\\d)(19\\d{2}|20\\d{2}|21\\d{2})-(\\d{2})-(\\d{2})[_T\\s-](\\d{2})[:\\-_](\\d{2})(?:[:\\-_](\\d{2}))?(?!\\d)")
         private val EPOCH_MILLIS_REGEX = Regex("(?<!\\d)(1[4-9]\\d{11}|2[0-1]\\d{11})(?!\\d)")
+        private val COMPACT_DATE_REGEX = Regex("(?<!\\d)(19\\d{2}|20\\d{2}|21\\d{2})(\\d{2})(\\d{2})[_-]?(\\d{2})(\\d{2})(\\d{2})?(?!\\d)")
         private val EPOCH_SECS_REGEX = Regex("(?<!\\d)(1[4-9]\\d{8}|2[0-1]\\d{8})(?!\\d)")
 
-        private fun formatHumanDate(year: Int, month: Int, day: Int, hour: Int, minute: Int): String {
-            val cal = java.util.Calendar.getInstance().apply {
-                set(year, month - 1, day, hour, minute, 0)
-                set(java.util.Calendar.MILLISECOND, 0)
+        private fun parseLocalDateMillis(
+            yearStr: String,
+            monthStr: String,
+            dayStr: String,
+            hourStr: String,
+            minuteStr: String,
+            secondStr: String?,
+            zoneId: ZoneId
+        ): Long? {
+            return try {
+                val dt = LocalDateTime.of(
+                    yearStr.toInt(),
+                    monthStr.toInt(),
+                    dayStr.toInt(),
+                    hourStr.toInt(),
+                    minuteStr.toInt(),
+                    secondStr?.ifEmpty { "0" }?.toInt() ?: 0
+                )
+                dt.atZone(zoneId).toInstant().toEpochMilli()
+            } catch (_: DateTimeException) {
+                null
+            } catch (_: NumberFormatException) {
+                null
             }
-            return java.text.SimpleDateFormat("MMM d, yyyy • h:mm a", java.util.Locale.getDefault()).format(cal.time)
         }
 
-        private fun formatEpochMillis(epochMs: Long): String =
-            java.text.SimpleDateFormat("MMM d, yyyy • h:mm a", java.util.Locale.getDefault())
-                .format(java.util.Date(epochMs))
-
-        private fun extractEpochMillis(fileName: String): Long? {
-            EPOCH_MILLIS_REGEX.find(fileName)?.value?.toLongOrNull()?.let { return it }
-            EPOCH_SECS_REGEX.find(fileName)?.value?.toLongOrNull()?.let { return it * 1000L }
-            return null
-        }
-
-        fun extractRideSortKey(fileName: String): String {
-            SEP_DATE_REGEX.find(fileName)?.let { m ->
-                val (y, mo, d, h, mi) = m.destructured
-                val s = m.groupValues.getOrNull(6)?.ifEmpty { "00" } ?: "00"
-                return "$y$mo$d$h$mi$s"
-            }
-            COMPACT_DATE_REGEX.find(fileName)?.let { m ->
-                val (y, mo, d, h, mi) = m.destructured
-                val s = m.groupValues.getOrNull(6)?.ifEmpty { "00" } ?: "00"
-                return "$y$mo$d$h$mi$s"
-            }
-            extractEpochMillis(fileName)?.let { ms ->
-                val fmt = java.text.SimpleDateFormat("yyyyMMddHHmmss", java.util.Locale.US).apply {
-                    timeZone = java.util.TimeZone.getTimeZone("UTC")
-                }
-                return fmt.format(java.util.Date(ms))
-            }
-            return fileName
-        }
-
-        fun formatRideDisplayName(fileName: String): String {
+        fun extractRideTimestampMillis(
+            fileName: String,
+            zoneId: ZoneId = ZoneId.systemDefault()
+        ): Long? {
             val base = fileName.removeSuffix(".fit").removeSuffix(".FIT")
             SEP_DATE_REGEX.find(base)?.let { m ->
                 val (y, mo, d, h, mi) = m.destructured
-                val moInt = mo.toIntOrNull() ?: 0
-                val dInt = d.toIntOrNull() ?: 0
-                val hInt = h.toIntOrNull() ?: -1
-                val miInt = mi.toIntOrNull() ?: -1
-                if (moInt in 1..12 && dInt in 1..31 && hInt in 0..23 && miInt in 0..59) {
-                    return formatHumanDate(y.toInt(), moInt, dInt, hInt, miInt)
-                }
+                parseLocalDateMillis(y, mo, d, h, mi, m.groupValues.getOrNull(6), zoneId)?.let { return it }
             }
+            // Check 13-digit epoch millis before compact YYYYMMDDHHMM dates so values like 1762011214300 aren't misread as 1762.
+            EPOCH_MILLIS_REGEX.find(base)?.value?.toLongOrNull()?.let { return it }
             COMPACT_DATE_REGEX.find(base)?.let { m ->
                 val (y, mo, d, h, mi) = m.destructured
-                val moInt = mo.toIntOrNull() ?: 0
-                val dInt = d.toIntOrNull() ?: 0
-                val hInt = h.toIntOrNull() ?: -1
-                val miInt = mi.toIntOrNull() ?: -1
-                if (moInt in 1..12 && dInt in 1..31 && hInt in 0..23 && miInt in 0..59) {
-                    return formatHumanDate(y.toInt(), moInt, dInt, hInt, miInt)
-                }
+                parseLocalDateMillis(y, mo, d, h, mi, m.groupValues.getOrNull(6), zoneId)?.let { return it }
             }
-            extractEpochMillis(base)?.let { ms ->
-                return formatEpochMillis(ms)
-            }
-            return fileName
+            EPOCH_SECS_REGEX.find(base)?.value?.toLongOrNull()?.let { return it * 1000L }
+            return null
         }
 
-        fun sortRidesNewestFirst(fileNames: List<String>): List<String> =
-            fileNames.sortedByDescending { extractRideSortKey(it) }
+        fun extractRideSortKey(
+            fileName: String,
+            zoneId: ZoneId = ZoneId.systemDefault()
+        ): String {
+            extractRideTimestampMillis(fileName, zoneId)?.let { ms ->
+                return "1_%016d".format(Locale.US, ms)
+            }
+            return "0_$fileName"
+        }
+
+        fun formatRideDisplayName(
+            context: Context,
+            fileName: String
+        ): String = formatRideDisplayName(
+            fileName = fileName,
+            is24Hour = android.text.format.DateFormat.is24HourFormat(context)
+        )
+
+        fun formatRideDisplayName(
+            fileName: String,
+            is24Hour: Boolean = false,
+            locale: Locale = Locale.getDefault(),
+            zoneId: ZoneId = ZoneId.systemDefault()
+        ): String {
+            val ms = extractRideTimestampMillis(fileName, zoneId) ?: return fileName
+            val pattern = if (is24Hour) "MMM d, yyyy • HH:mm" else "MMM d, yyyy • h:mm a"
+            val fmt = DateTimeFormatter.ofPattern(pattern, locale)
+            return Instant.ofEpochMilli(ms).atZone(zoneId).format(fmt)
+        }
+
+        fun sortRidesNewestFirst(
+            fileNames: List<String>,
+            zoneId: ZoneId = ZoneId.systemDefault()
+        ): List<String> =
+            fileNames.sortedWith(
+                compareByDescending<String> { extractRideTimestampMillis(it, zoneId) ?: Long.MIN_VALUE }
+                    .thenByDescending { it }
+            )
 
         data class FitCrcResult(val valid: Boolean, val reason: String = "OK")
 
