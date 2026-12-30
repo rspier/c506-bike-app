@@ -18,6 +18,7 @@ import android.widget.ArrayAdapter
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -34,7 +35,14 @@ import com.google.android.material.progressindicator.LinearProgressIndicator
 
 class MainActivity : AppCompatActivity(), C506BleManager.Listener {
 
+    private companion object {
+        private const val MAX_UI_LOG_LINES = 200
+        private const val KEY_LOG_VISIBLE = "log_visible"
+        private const val KEY_NEXT_PROBE_ORIGIN = "next_probe_origin"
+    }
+
     private lateinit var toolbar: MaterialToolbar
+    private lateinit var scrollMain: ScrollView
     private lateinit var cardSetup: MaterialCardView
     private lateinit var btnBlePerms: MaterialButton
     private lateinit var btnNotifAccess: MaterialButton
@@ -55,6 +63,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     private var lastSavedRideUri: Uri? = null
     private var lastSavedRideName: String? = null
 
+    private val logLines = ArrayDeque<String>(MAX_UI_LOG_LINES)
     private val foundDevices = mutableListOf<BluetoothDevice>()
     private val foundLabels = mutableListOf<String>()
     private var deviceAdapter: ArrayAdapter<String>? = null
@@ -84,7 +93,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         uri ?: return@registerForActivityResult
         ioExecutor.execute {
             try {
-                val maxBytes = 10 * 1024 * 1024
+                val maxBytes = C506AgnssUploader.MAX_AGNSS_BYTES
                 val bytes = contentResolver.openInputStream(uri)?.use { stream ->
                     val out = java.io.ByteArrayOutputStream()
                     val buf = ByteArray(8192)
@@ -103,12 +112,17 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
                 val name = "${System.currentTimeMillis()}__agnss.bin"
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (bytes.isEmpty()) {
+                        Toast.makeText(this, "Selected AGNSS file is empty", Toast.LENGTH_SHORT).show()
+                        return@runOnUiThread
+                    }
                     val started = C506BleManager.uploadAgnss(name, bytes)
-                    Toast.makeText(
-                        this,
-                        if (started) "Uploading AGNSS (${bytes.size} B)..." else "Connect to C506 first",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    val msg = when {
+                        started -> "Uploading AGNSS (${bytes.size} B)..."
+                        C506BleManager.state != C506BleManager.ConnState.READY -> "Connect to your C506 first"
+                        else -> "Another transfer is already in progress"
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 runOnUiThread {
@@ -119,12 +133,15 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         C506BleManager.init(applicationContext)
 
         toolbar = findViewById(R.id.toolbar)
+        scrollMain = findViewById(R.id.scrollMain)
         cardSetup = findViewById(R.id.cardSetup)
         btnBlePerms = findViewById(R.id.btnBlePerms)
         btnNotifAccess = findViewById(R.id.btnNotifAccess)
@@ -143,10 +160,20 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         tvLog = findViewById(R.id.tvLog)
         scrollLog = findViewById(R.id.scrollLog)
 
+        var lastTouchY = 0f
         scrollLog.setOnTouchListener { v, event ->
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
-                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                MotionEvent.ACTION_DOWN -> {
+                    lastTouchY = event.y
+                    val canScrollAny = scrollLog.canScrollVertically(1) || scrollLog.canScrollVertically(-1)
+                    v.parent?.requestDisallowInterceptTouchEvent(canScrollAny)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = event.y - lastTouchY
+                    lastTouchY = event.y
+                    val dir = if (dy > 0f) -1 else 1
+                    v.parent?.requestDisallowInterceptTouchEvent(scrollLog.canScrollVertically(dir))
+                }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
                     v.parent?.requestDisallowInterceptTouchEvent(false)
             }
@@ -158,13 +185,21 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         tvBuildFooter.text =
             "v${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_HASH}) • ${BuildConfig.BUILD_TIME}"
 
+        val baseToolbarTop = toolbar.paddingTop
+        val baseToolbarMinHeight = toolbar.minimumHeight
         val baseFooterBottom = tvBuildFooter.paddingBottom
         ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { v, windowInsets ->
             val bars = windowInsets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
             v.setPadding(bars.left, 0, bars.right, 0)
-            toolbar.setPadding(toolbar.paddingLeft, bars.top, toolbar.paddingRight, toolbar.paddingBottom)
+            toolbar.minimumHeight = baseToolbarMinHeight + bars.top
+            toolbar.setPadding(
+                toolbar.paddingLeft,
+                baseToolbarTop + bars.top,
+                toolbar.paddingRight,
+                toolbar.paddingBottom
+            )
             tvBuildFooter.setPadding(
                 tvBuildFooter.paddingLeft,
                 tvBuildFooter.paddingTop,
@@ -175,6 +210,11 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         }
 
         setupToolbarMenu()
+
+        if (savedInstanceState != null) {
+            nextProbeOrigin = savedInstanceState.getInt(KEY_NEXT_PROBE_ORIGIN, 1)
+            setDebugLogVisible(savedInstanceState.getBoolean(KEY_LOG_VISIBLE, false), scrollToCard = false)
+        }
 
         switchForward.setOnCheckedChangeListener { _, isChecked ->
             C506BleManager.setForwardingEnabled(this, isChecked)
@@ -228,27 +268,12 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
             }
         }
         findViewById<MaterialButton>(R.id.btnSyncNewRides).setOnClickListener {
-            val started = C506BleManager.requestRideList(SrapProtocol.FILE_TYPE_FIT) { files ->
-                if (isFinishing || isDestroyed) return@requestRideList
-                val ctx = applicationContext
-                ioExecutor.execute {
-                    val localNames = C506FitDownloader.listDownloadedFileNames(ctx)
-                    val newFiles = C506FitDownloader.sortRidesNewestFirst(
-                        files.filter { key -> !localNames.contains(C506FitDownloader.normalizeFitName(key)) }
-                    )
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        if (newFiles.isEmpty()) {
-                            Toast.makeText(this, "All caught up — no new rides", Toast.LENGTH_SHORT).show()
-                        } else {
-                            Toast.makeText(this, "Syncing ${newFiles.size} new ride(s)...", Toast.LENGTH_SHORT).show()
-                            C506BleManager.downloadRideQueue(newFiles, SrapProtocol.FILE_TYPE_FIT)
-                        }
-                    }
-                }
-            }
-            if (!started) {
-                Toast.makeText(this, "Connect to your C506 first", Toast.LENGTH_SHORT).show()
+            when (C506BleManager.syncNewRides(this)) {
+                C506BleManager.ActionResult.STARTED -> Unit
+                C506BleManager.ActionResult.NOT_CONNECTED ->
+                    Toast.makeText(this, "Connect to your C506 first", Toast.LENGTH_SHORT).show()
+                C506BleManager.ActionResult.BUSY ->
+                    Toast.makeText(this, "Another transfer is already in progress", Toast.LENGTH_SHORT).show()
             }
         }
         findViewById<MaterialButton>(R.id.btnListRides).setOnClickListener {
@@ -269,11 +294,18 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         }
         findViewById<MaterialButton>(R.id.btnClearLog).setOnClickListener {
             C506BleManager.clearLog()
+            logLines.clear()
             tvLog.text = ""
         }
         findViewById<MaterialButton>(R.id.btnHideLog).setOnClickListener {
             setDebugLogVisible(false)
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_LOG_VISIBLE, cardDebugLog.visibility == View.VISIBLE)
+        outState.putInt(KEY_NEXT_PROBE_ORIGIN, nextProbeOrigin)
     }
 
     private fun setupToolbarMenu() {
@@ -322,6 +354,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
                 }
                 R.id.menu_clear_log -> {
                     C506BleManager.clearLog()
+                    logLines.clear()
                     tvLog.text = ""
                     Toast.makeText(this, "Debug log cleared", Toast.LENGTH_SHORT).show()
                     true
@@ -331,11 +364,14 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         }
     }
 
-    private fun setDebugLogVisible(visible: Boolean) {
+    private fun setDebugLogVisible(visible: Boolean, scrollToCard: Boolean = true) {
         cardDebugLog.visibility = if (visible) View.VISIBLE else View.GONE
         toolbar.menu.findItem(R.id.menu_toggle_log)?.title =
             if (visible) "Hide Debug Log" else "Show Debug Log"
         if (visible) {
+            if (scrollToCard) {
+                scrollMain.post { scrollMain.smoothScrollTo(0, cardDebugLog.top) }
+            }
             scrollLog.post { scrollLog.scrollTo(0, tvLog.bottom) }
         }
     }
@@ -358,6 +394,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         switchForward.isChecked = C506BleManager.isForwardingEnabled(this)
         switchAutoSyncTime.isChecked = C506BleManager.isAutoSyncTimeEnabled(this)
         refreshSetupCard()
+        logLines.clear()
         tvLog.text = ""
         C506BleManager.addListener(this)
     }
@@ -388,12 +425,14 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
 
     override fun onStateChanged(state: C506BleManager.ConnState, detail: String) {
         val (dotColor, headline, subtitle, buttonLabel) = when (state) {
-            C506BleManager.ConnState.DISCONNECTED -> Quad(
-                Color.parseColor("#9CA3AF"),
-                "Not connected",
-                "Tap Connect to pair with your Magene C506.",
-                "Connect"
-            )
+            C506BleManager.ConnState.DISCONNECTED -> {
+                val sub = if (detail.isNotBlank() && detail != "Not connected" && detail != "Disconnected") {
+                    "$detail • Tap Connect to try again."
+                } else {
+                    "Tap Connect to pair with your Magene C506."
+                }
+                Quad(Color.parseColor("#9CA3AF"), "Not connected", sub, "Connect")
+            }
             C506BleManager.ConnState.SCANNING -> Quad(
                 Color.parseColor("#F59E0B"),
                 "Searching...",
@@ -429,16 +468,24 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     }
 
     override fun onLogLine(line: String) {
-        if (tvLog.text.isEmpty()) {
-            tvLog.text = line
+        val wasNearBottom = cardDebugLog.visibility == View.VISIBLE &&
+            (scrollLog.scrollY + scrollLog.height) >= (tvLog.bottom - 120)
+        val incoming = line.split('\n')
+        var trimmed = false
+        for (l in incoming) {
+            logLines.addLast(l)
+            while (logLines.size > MAX_UI_LOG_LINES) {
+                logLines.removeFirst()
+                trimmed = true
+            }
+        }
+        if (trimmed || tvLog.text.isEmpty()) {
+            tvLog.text = logLines.joinToString("\n")
         } else {
             tvLog.append("\n$line")
         }
-        if (cardDebugLog.visibility == View.VISIBLE) {
-            val nearBottom = (scrollLog.scrollY + scrollLog.height) >= (tvLog.bottom - 120)
-            if (nearBottom) {
-                scrollLog.post { scrollLog.scrollTo(0, tvLog.bottom) }
-            }
+        if (wasNearBottom) {
+            scrollLog.post { scrollLog.scrollTo(0, tvLog.bottom) }
         }
     }
 
@@ -446,7 +493,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         layoutTransferProgress.visibility = View.VISIBLE
         btnShareRide.visibility = View.GONE
         btnCancelTransfer.visibility = View.VISIBLE
-        tvTransferStatus.text = if (total > 0) "$label ($current/$total)" else label
+        tvTransferStatus.text = if (total > 1) "$label ($current/$total)" else label
         progressTransfer.visibility = View.VISIBLE
         if (total > 1) {
             progressTransfer.isIndeterminate = false
@@ -486,14 +533,19 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
 
     private fun shareLastRide() {
         val uri = lastSavedRideUri ?: return
+        val fileName = lastSavedRideName ?: "Ride.fit"
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "application/octet-stream"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, lastSavedRideName ?: "Ride.fit")
+            putExtra(Intent.EXTRA_SUBJECT, fileName)
+            clipData = ClipData.newRawUri(fileName, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(shareIntent, "Share Ride (.fit)").apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         try {
-            startActivity(Intent.createChooser(shareIntent, "Share Ride (.fit)"))
+            startActivity(chooser)
         } catch (e: Exception) {
             Toast.makeText(this, "No app available to share: ${e.message}", Toast.LENGTH_SHORT).show()
         }
@@ -501,33 +553,38 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
 
     @SuppressLint("MissingPermission")
     override fun onDeviceFound(device: BluetoothDevice, name: String, rssi: Int) {
-        if (isFinishing || isDestroyed) return
+        if (isFinishing || isDestroyed || C506BleManager.state != C506BleManager.ConnState.SCANNING) return
         foundDevices.add(device)
         foundLabels.add("$name (${device.address})  [$rssi dBm]")
 
         if (deviceDialog == null) {
             val adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, foundLabels)
             deviceAdapter = adapter
-            deviceDialog = AlertDialog.Builder(this)
+            val dialog = AlertDialog.Builder(this)
                 .setTitle("Select Your C506")
-                .setAdapter(adapter) { dialog, which ->
-                    dialog.dismiss()
-                    deviceDialog = null
+                .setAdapter(adapter) { d, which ->
+                    d.dismiss()
+                    if (deviceDialog === d) deviceDialog = null
                     foundDevices.getOrNull(which)?.let {
                         C506BleManager.connect(this, it)
                         C506ForegroundService.start(this, autoConnect = false)
                     }
                 }
-                .setNegativeButton("Cancel") { dialog, _ ->
-                    dialog.dismiss()
-                    deviceDialog = null
+                .setNegativeButton("Cancel") { d, _ ->
+                    d.dismiss()
+                    if (deviceDialog === d) deviceDialog = null
                     C506BleManager.stopScan()
                 }
                 .setOnCancelListener {
-                    deviceDialog = null
+                    if (deviceDialog === it) deviceDialog = null
                     C506BleManager.stopScan()
                 }
-                .show()
+                .create()
+            dialog.setOnDismissListener {
+                if (deviceDialog === dialog) deviceDialog = null
+            }
+            deviceDialog = dialog
+            dialog.show()
         } else {
             deviceAdapter?.notifyDataSetChanged()
         }
@@ -547,9 +604,11 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         }
 
     private fun showAppFilterDialog() {
-        appFilterDialog?.dismiss()
-        appFilterDialog = ChooseAppsDialog.show(this) {
-            appFilterDialog = null
+        val prev = appFilterDialog
+        appFilterDialog = null
+        prev?.dismiss()
+        appFilterDialog = ChooseAppsDialog.show(this) { dismissed ->
+            if (appFilterDialog === dismissed) appFilterDialog = null
         }
     }
 
@@ -563,8 +622,10 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         items.add("Call Hangup Test")
         items.add("Test Emoji (raw)")
 
-        iconProbeDialog?.dismiss()
-        iconProbeDialog = AlertDialog.Builder(this)
+        val prev = iconProbeDialog
+        iconProbeDialog = null
+        prev?.dismiss()
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Probe C506 Icons & Call Banner")
             .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
@@ -609,8 +670,12 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
                 showIconProbeDialog()
             }
             .setNegativeButton("Close", null)
-            .setOnDismissListener { iconProbeDialog = null }
-            .show()
+            .create()
+        dialog.setOnDismissListener {
+            if (iconProbeDialog === dialog) iconProbeDialog = null
+        }
+        iconProbeDialog = dialog
+        dialog.show()
     }
 
     private fun requestBlePermissions() {

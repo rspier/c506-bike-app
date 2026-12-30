@@ -5,9 +5,12 @@ import android.content.Intent
 import android.graphics.drawable.Drawable
 import android.text.Editable
 import android.text.TextWatcher
+import android.util.AttributeSet
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.BaseAdapter
 import android.widget.CheckBox
 import android.widget.EditText
@@ -15,8 +18,30 @@ import android.widget.ImageView
 import android.widget.ListView
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
+import androidx.core.view.AccessibilityDelegateCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import com.google.android.material.button.MaterialButton
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * ListView that caps its height at 360dp while shrinking gracefully above the IME or in landscape.
+ */
+class MaxHeightListView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0
+) : ListView(context, attrs, defStyleAttr) {
+    private val maxHeightPx: Int = (360f * resources.displayMetrics.density).toInt()
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val mode = MeasureSpec.getMode(heightMeasureSpec)
+        val size = MeasureSpec.getSize(heightMeasureSpec)
+        val bounded = if (mode == MeasureSpec.UNSPECIFIED) maxHeightPx else minOf(maxHeightPx, size)
+        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(bounded, MeasureSpec.AT_MOST))
+    }
+}
 
 /**
  * Searchable per-app notification filter dialog.
@@ -38,7 +63,8 @@ object ChooseAppsDialog {
         val cb: CheckBox = view.findViewById(R.id.cbAppAllowed)
     }
 
-    fun show(context: Context, onDismiss: (() -> Unit)? = null): AlertDialog {
+    fun show(context: Context, onDismiss: ((AlertDialog) -> Unit)? = null): AlertDialog {
+        val appCtx = context.applicationContext
         val view = LayoutInflater.from(context).inflate(R.layout.dialog_choose_apps, null)
         val etSearch = view.findViewById<EditText>(R.id.etSearchApps)
         val tvCount = view.findViewById<TextView>(R.id.tvAppCount)
@@ -49,8 +75,16 @@ object ChooseAppsDialog {
         val allEntries = mutableListOf<AppEntry>()
         val filtered = mutableListOf<AppEntry>()
         var currentQuery = ""
+        var isLoading = true
+
+        btnAll.isEnabled = false
+        btnNone.isEnabled = false
 
         fun updateCount() {
+            if (isLoading) {
+                tvCount.text = "Loading apps..."
+                return
+            }
             val allowedTotal = allEntries.count { it.allowed }
             tvCount.text = if (allEntries.isEmpty()) {
                 "No apps found"
@@ -88,19 +122,24 @@ object ChooseAppsDialog {
                     holder.icon.setImageResource(android.R.drawable.sym_def_app_icon)
                 }
 
-                holder.cb.setOnCheckedChangeListener(null)
                 holder.cb.isChecked = entry.allowed
-                holder.cb.contentDescription = "Allow notifications from ${entry.label}"
-                val toggle = { newVal: Boolean ->
-                    entry.allowed = newVal
-                    C506BleManager.setAppMuted(context, entry.packageName, !newVal)
-                    updateCount()
-                }
-                holder.cb.setOnCheckedChangeListener { _, isChecked ->
-                    toggle(isChecked)
-                }
+                ViewCompat.setAccessibilityDelegate(rowView, object : AccessibilityDelegateCompat() {
+                    override fun onInitializeAccessibilityNodeInfo(
+                        host: View,
+                        info: AccessibilityNodeInfoCompat
+                    ) {
+                        super.onInitializeAccessibilityNodeInfo(host, info)
+                        info.isCheckable = true
+                        info.isChecked = entry.allowed
+                        info.contentDescription = "${entry.label}, ${entry.packageName}"
+                    }
+                })
                 rowView.setOnClickListener {
-                    holder.cb.isChecked = !holder.cb.isChecked
+                    val newVal = !entry.allowed
+                    entry.allowed = newVal
+                    holder.cb.isChecked = newVal
+                    C506BleManager.setAppMuted(appCtx, entry.packageName, !newVal)
+                    updateCount()
                 }
                 return rowView
             }
@@ -131,21 +170,29 @@ object ChooseAppsDialog {
                 applyFilter()
             }
         })
+        etSearch.setOnEditorActionListener { v, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                val imm = v.context.getSystemService(InputMethodManager::class.java)
+                imm?.hideSoftInputFromWindow(v.windowToken, 0)
+                v.clearFocus()
+                true
+            } else {
+                false
+            }
+        }
 
         btnAll.setOnClickListener {
-            for (e in filtered) {
-                e.allowed = true
-                C506BleManager.setAppMuted(context, e.packageName, false)
-            }
+            if (isLoading || filtered.isEmpty()) return@setOnClickListener
+            for (e in filtered) e.allowed = true
+            C506BleManager.setAppsMuted(appCtx, filtered.map { it.packageName }, false)
             adapter.notifyDataSetChanged()
             updateCount()
         }
 
         btnNone.setOnClickListener {
-            for (e in filtered) {
-                e.allowed = false
-                C506BleManager.setAppMuted(context, e.packageName, true)
-            }
+            if (isLoading || filtered.isEmpty()) return@setOnClickListener
+            for (e in filtered) e.allowed = false
+            C506BleManager.setAppsMuted(appCtx, filtered.map { it.packageName }, true)
             adapter.notifyDataSetChanged()
             updateCount()
         }
@@ -153,18 +200,20 @@ object ChooseAppsDialog {
         val executor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "c506-apps-loader").apply { isDaemon = true }
         }
+        val cancelled = AtomicBoolean(false)
 
         val dialog = AlertDialog.Builder(context)
             .setTitle("Choose Apps")
             .setView(view)
             .setPositiveButton("Done", null)
-            .setOnDismissListener {
-                executor.shutdownNow()
-                onDismiss?.invoke()
-            }
-            .show()
+            .create()
+        dialog.setOnDismissListener {
+            cancelled.set(true)
+            executor.shutdownNow()
+            onDismiss?.invoke(dialog)
+        }
+        dialog.show()
 
-        val appCtx = context.applicationContext
         val selfPkg = context.packageName
         executor.execute {
             val pm = appCtx.packageManager
@@ -178,14 +227,21 @@ object ChooseAppsDialog {
             pkgSet.remove(selfPkg)
 
             val muted = C506BleManager.getMutedApps(appCtx)
-            val loaded = pkgSet.map { pkg ->
+            val loaded = ArrayList<AppEntry>(pkgSet.size)
+            for (pkg in pkgSet) {
+                if (cancelled.get() || Thread.currentThread().isInterrupted) return@execute
                 val label = NotificationFormatter.getAppLabel(appCtx, pkg).ifBlank { pkg }
                 val icon = try { pm.getApplicationIcon(pkg) } catch (_: Exception) { null }
-                AppEntry(pkg, label, icon, allowed = !muted.contains(pkg))
-            }.sortedWith(compareByDescending<AppEntry> { it.allowed }.thenBy { it.label.lowercase() })
+                loaded.add(AppEntry(pkg, label, icon, allowed = !muted.contains(pkg)))
+            }
+            if (cancelled.get() || Thread.currentThread().isInterrupted) return@execute
+            loaded.sortWith(compareByDescending<AppEntry> { it.allowed }.thenBy { it.label.lowercase() })
 
             listView.post {
-                if (!dialog.isShowing) return@post
+                if (cancelled.get() || !dialog.isShowing) return@post
+                isLoading = false
+                btnAll.isEnabled = loaded.isNotEmpty()
+                btnNone.isEnabled = loaded.isNotEmpty()
                 allEntries.clear()
                 allEntries.addAll(loaded)
                 applyFilter()

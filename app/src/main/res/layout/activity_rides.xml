@@ -121,8 +121,8 @@
         android:gravity="center"
         android:padding="24dp"
         android:text="Loading rides..."
+        android:textColor="?attr/colorOnSurfaceVariant"
         android:textSize="14sp"
-        android:alpha="0.7"
         android:visibility="gone" />
 
     <ListView
@@ -161,6 +161,6 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:enabled="false"
-            android:text="Download (0)" />
+            android:text="Download" />
     </LinearLayout>
 </LinearLayout>

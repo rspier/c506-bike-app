@@ -18,6 +18,7 @@
         app:menu="@menu/main_menu" />
 
     <ScrollView
+        android:id="@+id/scrollMain"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
@@ -53,6 +54,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="Finish Setup"
+                        android:textColor="?attr/colorOnSurface"
                         android:textSize="15sp"
                         android:textStyle="bold" />
 
@@ -62,8 +64,8 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
                         android:text="Grant permissions so your phone can connect to your C506 and forward alerts."
-                        android:textSize="13sp"
-                        android:alpha="0.8" />
+                        android:textColor="?attr/colorOnSurfaceVariant"
+                        android:textSize="13sp" />
 
                     <LinearLayout
                         android:layout_width="match_parent"
@@ -125,6 +127,7 @@
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
                             android:text="Not connected"
+                            android:textColor="?attr/colorOnSurface"
                             android:textSize="19sp"
                             android:textStyle="bold" />
                     </LinearLayout>
@@ -136,8 +139,8 @@
                         android:layout_marginTop="4dp"
                         android:layout_marginStart="22dp"
                         android:text="Tap Connect to pair with your Magene C506."
-                        android:textSize="13sp"
-                        android:alpha="0.72" />
+                        android:textColor="?attr/colorOnSurfaceVariant"
+                        android:textSize="13sp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnConnectToggle"
@@ -166,9 +169,9 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="Notifications"
+                        android:textColor="?attr/colorOnSurfaceVariant"
                         android:textSize="13sp"
-                        android:textStyle="bold"
-                        android:alpha="0.65" />
+                        android:textStyle="bold" />
 
                     <com.google.android.material.materialswitch.MaterialSwitch
                         android:id="@+id/switchForward"
@@ -182,8 +185,8 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="Sends compact alerts and incoming calls directly over Bluetooth."
-                        android:textSize="12sp"
-                        android:alpha="0.68" />
+                        android:textColor="?attr/colorOnSurfaceVariant"
+                        android:textSize="12sp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnAppFilter"
@@ -213,9 +216,9 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="Bike Computer"
+                        android:textColor="?attr/colorOnSurfaceVariant"
                         android:textSize="13sp"
-                        android:textStyle="bold"
-                        android:alpha="0.65" />
+                        android:textStyle="bold" />
 
                     <com.google.android.material.materialswitch.MaterialSwitch
                         android:id="@+id/switchAutoSyncTime"
@@ -240,8 +243,8 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:text=""
-                            android:textSize="12sp"
-                            android:alpha="0.8" />
+                            android:textColor="?attr/colorOnSurfaceVariant"
+                            android:textSize="12sp" />
 
                         <com.google.android.material.progressindicator.LinearProgressIndicator
                             android:id="@+id/progressTransfer"
@@ -332,6 +335,7 @@
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
                             android:text="Debug Log"
+                            android:textColor="?attr/colorOnSurface"
                             android:textSize="13sp"
                             android:textStyle="bold" />
 
@@ -340,6 +344,7 @@
                             style="@style/Widget.Material3.Button.TextButton"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
+                            android:minWidth="48dp"
                             android:text="Copy" />
 
                         <com.google.android.material.button.MaterialButton
@@ -347,6 +352,7 @@
                             style="@style/Widget.Material3.Button.TextButton"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
+                            android:minWidth="48dp"
                             android:text="Clear" />
 
                         <com.google.android.material.button.MaterialButton
@@ -354,6 +360,7 @@
                             style="@style/Widget.Material3.Button.TextButton"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
+                            android:minWidth="48dp"
                             android:text="Hide" />
                     </LinearLayout>
 
@@ -388,8 +395,8 @@
         android:paddingVertical="6dp"
         android:fontFamily="monospace"
         android:gravity="center"
+        android:textColor="?attr/colorOnSurfaceVariant"
         android:textSize="10sp"
-        android:alpha="0.55"
         android:text="" />
 
 </LinearLayout>
