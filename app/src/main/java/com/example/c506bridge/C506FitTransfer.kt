@@ -39,13 +39,6 @@ class C506FitDownloader(
 ) {
     private enum class Phase { IDLE, AWAIT_LIST, AWAIT_INFO, RECEIVING, SAVING }
 
-    private val defaultMainHandler by lazy { Handler(Looper.getMainLooper()) }
-    private val defaultIoExecutor by lazy {
-        Executors.newSingleThreadExecutor { r ->
-            Thread(r, "c506-fit-io").apply { isDaemon = true }
-        }
-    }
-
     private var phase = Phase.IDLE
     private var transferGen = 0L
     private var nodeAddress: Byte = 0
@@ -436,6 +429,12 @@ class C506FitDownloader(
         private const val TRANSFER_TIMEOUT_MS = 10_000L
         const val MAX_FIT_FILE_BYTES = 25L * 1024L * 1024L
         private const val MAX_FIT_STEM_LENGTH = 116
+        private val defaultMainHandler by lazy { Handler(Looper.getMainLooper()) }
+        private val defaultIoExecutor by lazy {
+            Executors.newSingleThreadExecutor { r ->
+                Thread(r, "c506-fit-io").apply { isDaemon = true }
+            }
+        }
 
         private val CONTROL_OR_BIDI_REGEX = Regex("[\\u0000-\\u001F\\u007F\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
         private val UNSAFE_FILENAME_CHAR_REGEX = Regex("[^A-Za-z0-9._-]")

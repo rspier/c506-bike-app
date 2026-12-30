@@ -24,7 +24,6 @@ class C506AgnssUploader(
 ) {
     private enum class Phase { IDLE, AWAIT_START, AWAIT_INFO, SENDING_CHUNKS, AWAIT_WINDOW_ACK, AWAIT_COMPLETE }
 
-    private val defaultMainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
     private var timeoutRunnable: Runnable? = null
 
     private var phase = Phase.IDLE
@@ -292,5 +291,6 @@ class C506AgnssUploader(
     companion object {
         const val MAX_AGNSS_BYTES = 10 * 1024 * 1024
         private const val UPLOAD_TIMEOUT_MS = 10_000L
+        private val defaultMainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
     }
 }

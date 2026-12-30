@@ -175,8 +175,8 @@ object NotificationFormatter {
             if (isSelfMessagingReply(
                     msgPersonKey = last.person?.key,
                     msgPersonName = last.person?.name?.toString(),
-                    selfKey = selfPerson?.key,
-                    selfName = selfPerson?.name?.toString()
+                    selfKey = selfPerson.key,
+                    selfName = selfPerson.name?.toString()
                 )
             ) {
                 return BodyResult(null, "", isSelfReply = true)

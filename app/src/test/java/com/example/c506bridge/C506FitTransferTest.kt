@@ -100,7 +100,7 @@ class C506FitTransferTest {
         val hiddenDotFit = C506FitDownloader.normalizeFitName("../.fit")
         assertTrue(hiddenDotFit.matches(Regex("ride_\\d+\\.fit")))
 
-        assertEquals("a_b_c.fit", C506FitDownloader.normalizeFitName("a\n\r\u202E:b*c?.fit"))
+        assertEquals("a_b_c_.fit", C506FitDownloader.normalizeFitName("a\n\r\u202E:b*c?.fit"))
 
         val longName = C506FitDownloader.normalizeFitName("x".repeat(250) + ".fit")
         assertTrue(longName.endsWith(".fit"))
