@@ -91,4 +91,11 @@ class SrapProtocolTest {
             parsed.payload
         )
     }
+
+    @Test
+    fun buildPhoneIncoming_respectsAttMtu() {
+        val pkt = SrapProtocol.buildPhoneIncoming(0x01, "Very Long Caller Name That Exceeds Default MTU", mtu = 23)
+        // ATT write-without-response payload limit is MTU - 3 = 20 bytes
+        assertTrue(pkt.size <= 20)
+    }
 }

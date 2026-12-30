@@ -79,4 +79,18 @@ class C506FitTransferTest {
         badMagic[8] = 'X'.code.toByte()
         assertEquals(false, C506FitDownloader.verifyFitCrc16(badMagic).valid)
     }
+
+    @Test
+    fun verifyFitCrc16_handlesZeroHeaderCrcAndTruncatedInputs() {
+        assertEquals(false, C506FitDownloader.verifyFitCrc16(ByteArray(10)).valid)
+
+        val zeroHdr = buildValidFit(14)
+        zeroHdr[12] = 0
+        zeroHdr[13] = 0
+        // Recompute trailing file CRC over the updated header bytes
+        val fCrc = C506FitDownloader.fitCrc16(zeroHdr, 0, zeroHdr.size - 2)
+        zeroHdr[zeroHdr.size - 2] = (fCrc and 0xFF).toByte()
+        zeroHdr[zeroHdr.size - 1] = ((fCrc ushr 8) and 0xFF).toByte()
+        assertEquals(true, C506FitDownloader.verifyFitCrc16(zeroHdr).valid)
+    }
 }

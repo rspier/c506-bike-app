@@ -14,11 +14,13 @@ class NotificationFormatterTest {
     }
 
     @Test
-    fun buildCompactBannerText_formatsDirectAndGroupMessages() {
+    fun buildCompactBannerText_formatsSenderWithoutManglingColonsInBody() {
         assertEquals("A: Hey there", NotificationFormatter.buildCompactBannerText("Alice", "Hey there"))
         assertEquals("BS: See you at 5", NotificationFormatter.buildCompactBannerText("Bob Smith", "See you at 5"))
-        assertEquals("A: Running late", NotificationFormatter.buildCompactBannerText("Ride Group", "Alice: Running late"))
-        assertEquals("AS: On my way", NotificationFormatter.buildCompactBannerText("Ride Group", "Alice Smith: On my way"))
+        // Colons in normal message bodies must NOT be mangled as fake inline senders
+        assertEquals("C: 10:30 AM", NotificationFormatter.buildCompactBannerText("Calendar", "10:30 AM"))
+        assertEquals("R: Reminder: Buy milk", NotificationFormatter.buildCompactBannerText("Reminders", "Reminder: Buy milk"))
+        assertEquals("B: https://example.com", NotificationFormatter.buildCompactBannerText("Bob", "https://example.com"))
     }
 
     @Test
