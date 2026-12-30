@@ -37,11 +37,9 @@ class C506FitTransferTest {
     }
 
     @Test
-    fun crc16Variants_matchStandardCheckValues() {
+    fun crc16Xmodem_matchesStandardCheckValue() {
         val check = "123456789".toByteArray(Charsets.US_ASCII)
         assertEquals(0x31C3, C506FitDownloader.crc16Xmodem(check))
-        assertEquals(0xBB3D, C506FitDownloader.crc16Arc(check))
-        assertEquals(0x2189, C506FitDownloader.crc16Kermit(check))
     }
 
     @Test

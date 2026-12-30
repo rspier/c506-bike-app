@@ -129,7 +129,7 @@ class C506AgnssUploader(
                 onError("AGNSS file too large ($totalPackages packets exceeds 16-bit limit)")
                 return true
             }
-            val crc = C506FitDownloader.crc16CcittFalse(fileBytes)
+            val crc = C506FitDownloader.crc16Xmodem(fileBytes)
             phase = Phase.AWAIT_INFO
             armTimeout()
             val infoCmd = SrapProtocol.buildWriteFileInfo(
@@ -140,7 +140,7 @@ class C506AgnssUploader(
                 crc = crc,
                 fileName = fileName
             )
-            log("TX AGNSS FileInfo: name=$fileName len=${fileBytes.size}B pkgs=$totalPackages chunk=$chunkSize crc=0x%04X (NOTE: CRC-16/CCITT-FALSE; verify against libcrc.so if device rejects)".format(crc))
+            log("TX AGNSS FileInfo: name=$fileName len=${fileBytes.size}B pkgs=$totalPackages chunk=$chunkSize crc=0x%04X (CRC-16/XMODEM)".format(crc))
             sendControl(infoCmd)
             return true
         }

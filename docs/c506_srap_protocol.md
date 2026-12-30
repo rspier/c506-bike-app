@@ -250,7 +250,7 @@ Response (`BaseSRAPFileInfoCommand.decodeRealData`) populates:
    - Payload offset `2` (`UINT16`): `dataLength`
    - Payload offset `4+`: raw `.fit` file bytes
 2. Acknowledge packet windows on `CC05`/`CC06` via `SRAPFilePacketNotificationCommand` (`F1 01 26`, payload `[index (UINT16), 0x00, 0x00, ...]`).
-3. Verify the reassembled file against `decodeCrc`. Note: the APK calls native `libcrc.so` (`com.bls.blslib.CRC.calCrc(long length, byte[] data)` returning an `int`). When implementing your own client, capture one ride transfer or inspect `libcrc.so` to confirm the exact CRC-16 polynomial/init/XOR parameters.
+3. Verify the reassembled file against `decodeCrc` using **CRC-16/XMODEM** (poly `0x1021`, init `0x0000`, refin/refout `false`, xorout `0x0000` — hardware-verified on Magene C506). The APK implements this via native `libcrc.so` (`com.bls.blslib.CRC.calCrc(long length, byte[] data)` returning an `int`).
 4. Send `SRAPTransformCompleteCommand` (`F2 01 24`, same layout as Start with `fileTransformControl = 2`).
 5. Send `WriteSRAPSyncEndCommand` (`F2 10 E1`, payload `[0x06, 0x01, 0x00, 0x00, 0x00]`).
 

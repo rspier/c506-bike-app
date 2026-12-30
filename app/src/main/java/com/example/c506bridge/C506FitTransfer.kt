@@ -266,23 +266,16 @@ class C506FitDownloader(
             return
         }
 
-        val srapCcitt = crc16CcittFalse(bytes)
-        val srapModbus = crc16Modbus(bytes)
         val srapXmodem = crc16Xmodem(bytes)
-        val srapArc = crc16Arc(bytes)
-        val srapKermit = crc16Kermit(bytes)
+        if (crc != 0 && srapXmodem != crc) {
+            phase = Phase.IDLE
+            sendControl(SrapProtocol.buildFileDoneAck(node, 0x01))
+            sendControl(SrapProtocol.buildSyncEnd(node))
+            onError("SRAP CRC-16/XMODEM mismatch: got 0x%04X, expected 0x%04X".format(srapXmodem, crc))
+            return
+        }
         val srapNote = if (crc != 0) {
-            val match = when (crc) {
-                srapCcitt -> "MATCH: CCITT-FALSE"
-                srapModbus -> "MATCH: MODBUS"
-                srapXmodem -> "MATCH: XMODEM"
-                srapArc -> "MATCH: ARC"
-                srapKermit -> "MATCH: KERMIT"
-                else -> "no match (ccitt=0x%04X modbus=0x%04X xmodem=0x%04X arc=0x%04X kermit=0x%04X)".format(
-                    srapCcitt, srapModbus, srapXmodem, srapArc, srapKermit
-                )
-            }
-            "device CRC=0x%04X [%s]".format(crc, match)
+            "CRC-16/XMODEM=0x%04X OK".format(srapXmodem)
         } else {
             "device CRC=0x0000"
         }
@@ -552,56 +545,13 @@ class C506FitDownloader(
             return FitCrcResult(true)
         }
 
-        fun crc16CcittFalse(data: ByteArray): Int {
-            var crc = 0xFFFF
-            for (b in data) {
-                crc = crc xor ((b.toInt() and 0xFF) shl 8)
-                repeat(8) {
-                    crc = if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x1021) and 0xFFFF else (crc shl 1) and 0xFFFF
-                }
-            }
-            return crc and 0xFFFF
-        }
-
-        fun crc16Modbus(data: ByteArray): Int {
-            var crc = 0xFFFF
-            for (b in data) {
-                crc = crc xor (b.toInt() and 0xFF)
-                repeat(8) {
-                    crc = if ((crc and 0x0001) != 0) (crc ushr 1) xor 0xA001 else crc ushr 1
-                }
-            }
-            return crc and 0xFFFF
-        }
-
+        /** CRC-16/XMODEM (poly 0x1021, init 0x0000, no reflect, xorout 0x0000) — matches C506 SRAP FileInfo CRC. */
         fun crc16Xmodem(data: ByteArray): Int {
             var crc = 0x0000
             for (b in data) {
                 crc = crc xor ((b.toInt() and 0xFF) shl 8)
                 repeat(8) {
                     crc = if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x1021) and 0xFFFF else (crc shl 1) and 0xFFFF
-                }
-            }
-            return crc and 0xFFFF
-        }
-
-        fun crc16Arc(data: ByteArray): Int {
-            var crc = 0x0000
-            for (b in data) {
-                crc = crc xor (b.toInt() and 0xFF)
-                repeat(8) {
-                    crc = if ((crc and 0x0001) != 0) (crc ushr 1) xor 0xA001 else crc ushr 1
-                }
-            }
-            return crc and 0xFFFF
-        }
-
-        fun crc16Kermit(data: ByteArray): Int {
-            var crc = 0x0000
-            for (b in data) {
-                crc = crc xor (b.toInt() and 0xFF)
-                repeat(8) {
-                    crc = if ((crc and 0x0001) != 0) (crc ushr 1) xor 0x8408 else crc ushr 1
                 }
             }
             return crc and 0xFFFF
