@@ -59,18 +59,20 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     private val foundLabels = mutableListOf<String>()
     private var deviceAdapter: ArrayAdapter<String>? = null
     private var deviceDialog: AlertDialog? = null
-    private var rideListDialog: AlertDialog? = null
     private var appFilterDialog: AlertDialog? = null
     private var iconProbeDialog: AlertDialog? = null
     private var nextProbeOrigin: Int = 1
+    private val ioExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "c506-main-io").apply { isDaemon = true }
+    }
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        val allGranted = results.values.all { it }
+        val btOk = hasBlePermissions()
         Toast.makeText(
             this,
-            if (allGranted) "Bluetooth permissions granted" else "Some permissions denied",
+            if (btOk) "Bluetooth permissions granted" else "Bluetooth permissions denied",
             Toast.LENGTH_SHORT
         ).show()
         refreshSetupCard()
@@ -80,17 +82,40 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         uri ?: return@registerForActivityResult
-        try {
-            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@registerForActivityResult
-            val name = "${System.currentTimeMillis()}__agnss.bin"
-            val started = C506BleManager.uploadAgnss(name, bytes)
-            Toast.makeText(
-                this,
-                if (started) "Uploading AGNSS (${bytes.size} B)..." else "Connect to C506 first",
-                Toast.LENGTH_SHORT
-            ).show()
-        } catch (e: Exception) {
-            Toast.makeText(this, "Failed to read file: ${e.message}", Toast.LENGTH_SHORT).show()
+        ioExecutor.execute {
+            try {
+                val maxBytes = 10 * 1024 * 1024
+                val bytes = contentResolver.openInputStream(uri)?.use { stream ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            throw IllegalStateException("File exceeds 10 MB limit")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                } ?: return@execute
+                val name = "${System.currentTimeMillis()}__agnss.bin"
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    val started = C506BleManager.uploadAgnss(name, bytes)
+                    Toast.makeText(
+                        this,
+                        if (started) "Uploading AGNSS (${bytes.size} B)..." else "Connect to C506 first",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    Toast.makeText(this, "Failed to read file: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
@@ -205,15 +230,21 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         findViewById<MaterialButton>(R.id.btnSyncNewRides).setOnClickListener {
             val started = C506BleManager.requestRideList(SrapProtocol.FILE_TYPE_FIT) { files ->
                 if (isFinishing || isDestroyed) return@requestRideList
-                val localNames = C506FitDownloader.listDownloadedFileNames(this)
-                val newFiles = C506FitDownloader.sortRidesNewestFirst(
-                    files.filter { key -> !localNames.contains(C506FitDownloader.normalizeFitName(key)) }
-                )
-                if (newFiles.isEmpty()) {
-                    Toast.makeText(this, "All caught up — no new rides", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this, "Syncing ${newFiles.size} new ride(s)...", Toast.LENGTH_SHORT).show()
-                    C506BleManager.downloadRideQueue(newFiles, SrapProtocol.FILE_TYPE_FIT)
+                val ctx = applicationContext
+                ioExecutor.execute {
+                    val localNames = C506FitDownloader.listDownloadedFileNames(ctx)
+                    val newFiles = C506FitDownloader.sortRidesNewestFirst(
+                        files.filter { key -> !localNames.contains(C506FitDownloader.normalizeFitName(key)) }
+                    )
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (newFiles.isEmpty()) {
+                            Toast.makeText(this, "All caught up — no new rides", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(this, "Syncing ${newFiles.size} new ride(s)...", Toast.LENGTH_SHORT).show()
+                            C506BleManager.downloadRideQueue(newFiles, SrapProtocol.FILE_TYPE_FIT)
+                        }
+                    }
                 }
             }
             if (!started) {
@@ -227,7 +258,13 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         findViewById<MaterialButton>(R.id.btnCopyLog).setOnClickListener {
             val text = tvLog.text?.toString().orEmpty()
             val cm = getSystemService(ClipboardManager::class.java)
-            cm?.setPrimaryClip(ClipData.newPlainText("C506 Debug Log", text))
+            val clip = ClipData.newPlainText("C506 Debug Log", text)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                clip.description.extras = android.os.PersistableBundle().apply {
+                    putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+            cm?.setPrimaryClip(clip)
             Toast.makeText(this, "Debug log copied", Toast.LENGTH_SHORT).show()
         }
         findViewById<MaterialButton>(R.id.btnClearLog).setOnClickListener {
@@ -333,14 +370,20 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     override fun onStop() {
         deviceDialog?.dismiss()
         deviceDialog = null
-        rideListDialog?.dismiss()
-        rideListDialog = null
         appFilterDialog?.dismiss()
         appFilterDialog = null
         iconProbeDialog?.dismiss()
         iconProbeDialog = null
+        if (C506BleManager.state == C506BleManager.ConnState.SCANNING) {
+            C506BleManager.stopScan()
+        }
         C506BleManager.removeListener(this)
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        ioExecutor.shutdownNow()
+        super.onDestroy()
     }
 
     override fun onStateChanged(state: C506BleManager.ConnState, detail: String) {
@@ -411,7 +454,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         }
     }
 
-    override fun onTransferComplete(label: String, savedUri: Uri?, savedName: String?) {
+    override fun onTransferComplete(label: String, savedUri: Uri?, savedName: String?, isReplay: Boolean) {
         layoutTransferProgress.visibility = View.VISIBLE
         progressTransfer.visibility = View.GONE
         btnCancelTransfer.visibility = View.GONE
@@ -422,16 +465,20 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
             btnShareRide.text = if (!savedName.isNullOrBlank()) "Share $savedName" else "Share Ride (.fit)"
             btnShareRide.visibility = View.VISIBLE
         }
-        Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
+        if (!isReplay) {
+            Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
+        }
     }
 
-    override fun onTransferError(error: String) {
+    override fun onTransferError(error: String, isReplay: Boolean) {
         layoutTransferProgress.visibility = View.VISIBLE
         progressTransfer.visibility = View.GONE
         btnCancelTransfer.visibility = View.GONE
         btnShareRide.visibility = View.GONE
         tvTransferStatus.text = "Transfer failed: $error"
-        Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+        if (!isReplay) {
+            Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun shareLastRide() {
@@ -475,6 +522,7 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
                 }
                 .setOnCancelListener {
                     deviceDialog = null
+                    C506BleManager.stopScan()
                 }
                 .show()
         } else {
@@ -483,11 +531,6 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     }
 
     private fun requiredBlePermissions(): Array<String> = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
-            Manifest.permission.BLUETOOTH_SCAN,
-            Manifest.permission.BLUETOOTH_CONNECT,
-            Manifest.permission.POST_NOTIFICATIONS
-        )
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> arrayOf(
             Manifest.permission.BLUETOOTH_SCAN,
             Manifest.permission.BLUETOOTH_CONNECT
@@ -501,40 +544,10 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
         }
 
     private fun showAppFilterDialog() {
-        val pm = packageManager
-        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val pkgSet = linkedSetOf<String>()
-        pkgSet.addAll(C506BleManager.getSeenApps(this))
-        pkgSet.addAll(C506BleManager.getMutedApps(this))
-        pm.queryIntentActivities(launcherIntent, 0).forEach { ri ->
-            ri.activityInfo?.packageName?.let { pkgSet.add(it) }
-        }
-        pkgSet.remove(packageName)
-
-        if (pkgSet.isEmpty()) {
-            Toast.makeText(this, "No apps found yet", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val muted = C506BleManager.getMutedApps(this)
-        val entries = pkgSet.map { pkg ->
-            val label = NotificationFormatter.getAppLabel(this, pkg).ifBlank { pkg }
-            pkg to label
-        }.sortedBy { it.second.lowercase() }
-
-        val labels = entries.map { it.second }.toTypedArray()
-        val checked = entries.map { !muted.contains(it.first) }.toBooleanArray()
-
         appFilterDialog?.dismiss()
-        appFilterDialog = AlertDialog.Builder(this)
-            .setTitle("Forward Notifications From")
-            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                val pkg = entries[which].first
-                C506BleManager.setAppMuted(this, pkg, !isChecked)
-            }
-            .setPositiveButton("Done", null)
-            .setOnDismissListener { appFilterDialog = null }
-            .show()
+        appFilterDialog = ChooseAppsDialog.show(this) {
+            appFilterDialog = null
+        }
     }
 
     private fun showIconProbeDialog() {
@@ -598,7 +611,12 @@ class MainActivity : AppCompatActivity(), C506BleManager.Listener {
     }
 
     private fun requestBlePermissions() {
-        permLauncher.launch(requiredBlePermissions())
+        val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            requiredBlePermissions() + Manifest.permission.POST_NOTIFICATIONS
+        } else {
+            requiredBlePermissions()
+        }
+        permLauncher.launch(perms)
     }
 
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
