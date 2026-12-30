@@ -4,8 +4,8 @@ import android.app.Notification
 import android.content.Context
 import android.os.Build
 import android.os.Bundle
-import android.os.Parcelable
 import android.service.notification.StatusBarNotification
+import androidx.core.app.NotificationCompat
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -23,51 +23,62 @@ object NotificationFormatter {
 
     internal data class BodyResult(
         val inlineSender: String?,
-        val body: String
+        val body: String,
+        val isSelfReply: Boolean = false
     )
 
     private val WHITESPACE_REGEX = Regex("\\s+")
     private val appLabelCache = ConcurrentHashMap<String, String>()
 
-    fun format(context: Context, sbn: StatusBarNotification): Formatted? {
-        val notif = sbn.notification ?: return null
-        val extras = notif.extras ?: return null
-        val pkg = sbn.packageName ?: ""
-        val origin = SrapProtocol.originForPackage(pkg)
-        val isCall = notif.category == Notification.CATEGORY_CALL
+    fun format(
+        context: Context,
+        sbn: StatusBarNotification,
+        isCallOverride: Boolean? = null
+    ): Formatted? {
+        return try {
+            val notif = sbn.notification ?: return null
+            val extras = notif.extras ?: return null
+            val pkg = sbn.packageName ?: ""
+            val origin = SrapProtocol.originForPackage(pkg)
+            val isCall = isCallOverride ?: (notif.category == Notification.CATEGORY_CALL)
 
-        val rawTitle = extractTitle(extras)
-        val bodyResult = extractBody(extras)
+            val rawTitle = extractTitle(extras, isCall)
+            val bodyResult = extractBody(notif, extras)
+            if (bodyResult.isSelfReply) return null
 
-        if (rawTitle.isBlank() && bodyResult.body.isBlank()) return null
+            if (rawTitle.isBlank() && bodyResult.body.isBlank()) return null
 
-        val baseTitle = SrapProtocol.sanitizeForDevice(rawTitle)
-        val cleanText = SrapProtocol.sanitizeForDevice(bodyResult.body)
-        val cleanInlineSender = bodyResult.inlineSender?.let { SrapProtocol.sanitizeForDevice(it) }?.takeIf { it.isNotBlank() }
-        if (baseTitle.isBlank() && cleanText.isBlank()) return null
+            val baseTitle = SrapProtocol.sanitizeForDevice(rawTitle)
+            val cleanText = SrapProtocol.sanitizeForDevice(bodyResult.body)
+            val cleanInlineSender = bodyResult.inlineSender?.let { SrapProtocol.sanitizeForDevice(it) }?.takeIf { it.isNotBlank() }
+            if (baseTitle.isBlank() && cleanText.isBlank()) return null
 
-        val appLabel = if (!isCall && origin == SrapProtocol.ORIGIN_OTHER) {
-            shortAppLabel(getAppLabel(context, pkg))
-        } else {
-            ""
+            val appLabel = if (!isCall && origin == SrapProtocol.ORIGIN_OTHER) {
+                shortAppLabel(getAppLabel(context, pkg))
+            } else {
+                ""
+            }
+
+            // For the expanded notification view (title field)
+            val displayTitle = if (appLabel.isNotBlank() && !baseTitle.startsWith(appLabel, ignoreCase = true)) {
+                if (baseTitle.isBlank()) appLabel else "$appLabel - $baseTitle"
+            } else {
+                baseTitle
+            }
+
+            // The C506's short popup banner displays the hardcoded origin label (e.g. "OTHER")
+            // instead of the title field, so put uppercase sender initials at the front of message.
+            val bannerText = if (isCall) {
+                cleanText
+            } else {
+                buildCompactBannerText(cleanInlineSender ?: baseTitle, cleanText)
+            }
+
+            Formatted(origin = origin, title = displayTitle, text = bannerText, isCall = isCall)
+        } catch (_: RuntimeException) {
+            // Guard against third-party BadParcelableException when unparceling custom extras
+            null
         }
-
-        // For the expanded notification view (title field)
-        val displayTitle = if (appLabel.isNotBlank() && !baseTitle.startsWith(appLabel, ignoreCase = true)) {
-            if (baseTitle.isBlank()) appLabel else "$appLabel - $baseTitle"
-        } else {
-            baseTitle
-        }
-
-        // The C506's short popup banner displays the hardcoded origin label (e.g. "OTHER")
-        // instead of the title field, so put uppercase sender initials at the front of message.
-        val bannerText = if (isCall) {
-            cleanText
-        } else {
-            buildCompactBannerText(cleanInlineSender ?: baseTitle, cleanText)
-        }
-
-        return Formatted(origin = origin, title = displayTitle, text = bannerText, isCall = isCall)
     }
 
     internal fun buildCompactBannerText(sender: String, body: String): String {
@@ -86,6 +97,20 @@ object NotificationFormatter {
             .take(3)
             .joinToString("")
 
+    internal fun isSelfMessagingReply(
+        msgPersonKey: String?,
+        msgPersonName: String?,
+        selfKey: String?,
+        selfName: String?
+    ): Boolean {
+        if (msgPersonKey == null && msgPersonName.isNullOrBlank()) return true
+        if (msgPersonKey != null && msgPersonKey == selfKey) return true
+        if (msgPersonKey == null && selfKey == null && !msgPersonName.isNullOrBlank() && msgPersonName == selfName) {
+            return true
+        }
+        return false
+    }
+
     private fun shortAppLabel(label: String): String {
         val trimmed = label.trim()
         return if (trimmed.startsWith("Google ", ignoreCase = true) && trimmed.length > 7) {
@@ -95,16 +120,26 @@ object NotificationFormatter {
         }
     }
 
-    private fun extractTitle(extras: Bundle): String {
+    private fun extractTitle(extras: Bundle, isCall: Boolean): String {
+        if (isCall && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val person = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                extras.getParcelable(Notification.EXTRA_CALL_PERSON, android.app.Person::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                extras.getParcelable(Notification.EXTRA_CALL_PERSON) as? android.app.Person
+            }
+            val personName = person?.name?.toString()
+            if (!personName.isNullOrBlank()) return personName
+        }
         val convTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
         val baseTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
         if (!convTitle.isNullOrBlank()) return convTitle
         return baseTitle
     }
 
-    private fun extractBody(extras: Bundle): BodyResult {
+    private fun extractBody(notif: Notification, extras: Bundle): BodyResult {
         // 1. MessagingStyle: return structured sender/body so colons in normal messages aren't mangled
-        extractLatestMessagingStyle(extras)?.let { return it }
+        extractLatestMessagingStyle(notif, extras)?.let { return it }
 
         // 2. InboxStyle (e.g. Gmail summary): show up to 2 non-empty lines instead of "3 new messages"
         val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
@@ -128,9 +163,39 @@ object NotificationFormatter {
     }
 
     @Suppress("DEPRECATION")
-    private fun extractLatestMessagingStyle(extras: Bundle): BodyResult? {
-        val rawMessages: Array<Parcelable>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            extras.getParcelableArray(Notification.EXTRA_MESSAGES, Parcelable::class.java)
+    private fun extractLatestMessagingStyle(notif: Notification, extras: Bundle): BodyResult? {
+        val style = try {
+            NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notif)
+        } catch (_: RuntimeException) {
+            null
+        }
+        if (style != null) {
+            val last = style.messages.lastOrNull() ?: return null
+            val selfPerson = style.user
+            if (isSelfMessagingReply(
+                    msgPersonKey = last.person?.key,
+                    msgPersonName = last.person?.name?.toString(),
+                    selfKey = selfPerson?.key,
+                    selfName = selfPerson?.name?.toString()
+                )
+            ) {
+                return BodyResult(null, "", isSelfReply = true)
+            }
+            val body = last.text?.toString()?.trim().orEmpty()
+            if (body.isEmpty()) return null
+            val convTitle = style.conversationTitle?.toString()
+                ?: extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
+            val sender = last.person?.name?.toString()?.trim().orEmpty()
+            val inlineSender = if (!convTitle.isNullOrBlank() && sender.isNotEmpty() && sender != convTitle) {
+                sender
+            } else {
+                null
+            }
+            return BodyResult(inlineSender, body)
+        }
+
+        val rawMessages: Array<out android.os.Parcelable>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelableArray(Notification.EXTRA_MESSAGES, Bundle::class.java)
         } else {
             extras.getParcelableArray(Notification.EXTRA_MESSAGES)
         }

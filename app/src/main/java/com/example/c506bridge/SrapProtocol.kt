@@ -142,9 +142,11 @@ object SrapProtocol {
     ): ByteArray {
         val cleanTitle = if (sanitize) sanitizeForDevice(title) else title
         val cleanMsg = if (sanitize) sanitizeForDevice(message) else message
-        val maxTitleBytes = (mtu - 3 - 8).coerceIn(0, maxTitleCap.coerceIn(0, 255))
+        val totalBudget = (mtu - 11).coerceAtLeast(0)
+        val reservedForMsg = if (cleanMsg.isNotEmpty()) minOf(totalBudget, 12) else 0
+        val maxTitleBytes = (totalBudget - reservedForMsg).coerceIn(0, maxTitleCap.coerceIn(0, 255))
         val titleBytes = truncateUtf8(cleanTitle, maxTitleBytes, addEllipsis = true)
-        val maxMsgBytes = (mtu - 7 - titleBytes.size - 4).coerceAtLeast(0).coerceAtMost(255)
+        val maxMsgBytes = (totalBudget - titleBytes.size).coerceIn(0, 255)
         val msgBytes = truncateUtf8(cleanMsg, maxMsgBytes, addEllipsis = true)
         val hdr = header(nodeAddress, FN_WRITE, RES_SYSTEM, PAGE_NOTIFICATION)
         val buf = ByteBuffer.allocate(hdr.size + 4 + titleBytes.size + msgBytes.size)
@@ -409,9 +411,13 @@ object SrapProtocol {
             val charCount = Character.charCount(cp)
             val isEmojiOrUnsupported =
                 cp in 0x1F000..0x1FFFF || // Supplementary pictographs, emoticons, symbols, flags
+                cp in 0x2300..0x23FF ||   // Misc technical (e.g., watch, alarm clock)
                 cp in 0x2600..0x27BF ||   // Misc symbols & dingbats
+                cp in 0x2B00..0x2BFF ||   // Misc symbols & arrows (e.g., star)
+                cp in 0x200B..0x200F ||   // Zero-width spaces, joiners, LRM/RLM
+                cp in 0x202A..0x202E ||   // BiDi embedding & override marks
+                cp in 0x2066..0x2069 ||   // BiDi isolate marks
                 cp in 0xFE00..0xFE0F ||   // Variation selectors
-                cp == 0x200D ||           // Zero-width joiner
                 cp == 0x20E3 ||           // Combining enclosing keycap
                 cp == 0xFEFF              // BOM
             if (isEmojiOrUnsupported) {
@@ -432,7 +438,8 @@ object SrapProtocol {
         if (maxBytes <= 0 || text.isEmpty()) return ByteArray(0)
         val full = text.toByteArray(StandardCharsets.UTF_8)
         if (full.size <= maxBytes) return full
-        val ellipsis = if (addEllipsis && maxBytes >= 4) "..." else ""
+        val useEllipsis = addEllipsis && maxBytes >= 4
+        val ellipsis = if (useEllipsis) "..." else ""
         val limit = maxBytes - ellipsis.length
         val sb = StringBuilder()
         var used = 0
@@ -445,6 +452,10 @@ object SrapProtocol {
             sb.append(charStr)
             used += len
             i += Character.charCount(cp)
+        }
+        if (useEllipsis && sb.isEmpty()) {
+            // Avoid returning bare "..." with zero content characters on tight multi-byte budgets
+            return truncateUtf8(text, maxBytes, addEllipsis = false)
         }
         return (sb.toString().trimEnd() + ellipsis).toByteArray(StandardCharsets.UTF_8)
     }
