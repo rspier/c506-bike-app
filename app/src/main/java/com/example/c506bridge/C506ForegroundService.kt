@@ -1,5 +1,7 @@
 package com.example.c506bridge
 
+import android.Manifest
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,11 +10,13 @@ import android.app.Service
 import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
@@ -27,12 +31,28 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
         const val NOTIFICATION_ID = 1001
         const val ACTION_START = "com.example.c506bridge.ACTION_START"
         const val ACTION_STOP = "com.example.c506bridge.ACTION_STOP"
+        const val ACTION_GIVE_UP = "com.example.c506bridge.ACTION_GIVE_UP"
         const val EXTRA_AUTO_CONNECT = "extra_auto_connect"
 
         private val QUICK_BACKOFF_MS = longArrayOf(5_000L, 15_000L)
         private const val MAX_RECONNECT_WINDOW_MS = 20L * 60L * 1000L // 20 minutes
+        private const val GIVE_UP_WINDOW_MS = 60_000L
+
+        private val TERMINAL_DISCONNECT_REASONS = setOf(
+            "Unsupported device",
+            "Permission denied",
+            "Magene service not found",
+            "Bluetooth is off",
+            "Bluetooth unavailable"
+        )
 
         fun start(context: Context, autoConnect: Boolean = true) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
             val intent = Intent(context, C506ForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_AUTO_CONNECT, autoConnect)
@@ -71,6 +91,7 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
     private var giveUpRunnable: Runnable? = null
     private lateinit var openPendingIntent: PendingIntent
     private lateinit var stopPendingIntent: PendingIntent
+    private lateinit var giveUpPendingIntent: PendingIntent
 
     override fun onCreate() {
         super.onCreate()
@@ -88,21 +109,37 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
             Intent(this, C506ForegroundService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        giveUpPendingIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, C506ForegroundService::class.java).apply { action = ACTION_GIVE_UP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         C506BleManager.addListener(this, replayState = false)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            shutdownService()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                shutdownService()
+                return START_NOT_STICKY
+            }
+            ACTION_GIVE_UP -> {
+                if (!stoppedByUser && !userStopped && C506BleManager.state != C506BleManager.ConnState.READY) {
+                    shutdownService()
+                }
+                return START_NOT_STICKY
+            }
         }
 
+        cancelReconnect()
         userStopped = false
         stoppedByUser = false
         reconnectAttempt = 0
         disconnectedSinceMs = 0L
         passiveReconnectActive = false
         lastNotifText = ""
+        C506BleManager.addListener(this, replayState = false)
 
         val notif = buildNotification(C506BleManager.statusDetail)
         try {
@@ -116,15 +153,21 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
                 startForeground(NOTIFICATION_ID, notif)
             }
         } catch (_: Exception) {
-            stopSelf()
+            shutdownService()
             return START_NOT_STICKY
         }
 
         val shouldAutoConnect = intent?.getBooleanExtra(EXTRA_AUTO_CONNECT, true) ?: true
-        if (shouldAutoConnect && C506BleManager.state == C506BleManager.ConnState.DISCONNECTED) {
-            disconnectedSinceMs = android.os.SystemClock.elapsedRealtime()
-            armGiveUpTimer()
-            C506BleManager.reconnectLast(this, autoConnect = true)
+        if (C506BleManager.state == C506BleManager.ConnState.DISCONNECTED) {
+            if (shouldAutoConnect) {
+                disconnectedSinceMs = SystemClock.elapsedRealtime()
+                armGiveUpTimer()
+                C506BleManager.reconnectLast(this, autoConnect = true)
+            } else {
+                // Fast connect failure happened before the service started
+                shutdownService()
+                return START_NOT_STICKY
+            }
         }
         return START_NOT_STICKY
     }
@@ -139,6 +182,7 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
         stoppedByUser = true
         userStopped = true
         cancelReconnect()
+        C506BleManager.removeListener(this)
         C506BleManager.disconnect()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -157,9 +201,13 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
                 cancelReconnect()
             }
             C506BleManager.ConnState.DISCONNECTED -> {
+                if (detail in TERMINAL_DISCONNECT_REASONS) {
+                    shutdownService()
+                    return
+                }
                 if (!stoppedByUser && !userStopped && C506BleManager.getLastAddress(this) != null) {
                     if (disconnectedSinceMs == 0L) {
-                        disconnectedSinceMs = android.os.SystemClock.elapsedRealtime()
+                        disconnectedSinceMs = SystemClock.elapsedRealtime()
                     }
                     scheduleReconnect()
                 }
@@ -194,6 +242,11 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
 
     private fun armGiveUpTimer() {
         if (giveUpRunnable != null) return
+        val remainingMs = if (disconnectedSinceMs > 0L) {
+            (MAX_RECONNECT_WINDOW_MS - (SystemClock.elapsedRealtime() - disconnectedSinceMs)).coerceAtLeast(0L)
+        } else {
+            MAX_RECONNECT_WINDOW_MS
+        }
         val r = Runnable {
             giveUpRunnable = null
             if (!stoppedByUser && !userStopped && C506BleManager.state != C506BleManager.ConnState.READY) {
@@ -201,12 +254,24 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
             }
         }
         giveUpRunnable = r
-        handler.postDelayed(r, MAX_RECONNECT_WINDOW_MS)
+        handler.postDelayed(r, remainingMs)
+
+        // Handler delays pause in deep sleep; back it with ELAPSED_REALTIME_WAKEUP
+        val am = getSystemService(AlarmManager::class.java) ?: return
+        try {
+            am.setWindow(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + remainingMs,
+                GIVE_UP_WINDOW_MS,
+                giveUpPendingIntent
+            )
+        } catch (_: Exception) {
+        }
     }
 
     private fun scheduleReconnect() {
         if (reconnectRunnable != null) return
-        val elapsed = android.os.SystemClock.elapsedRealtime() - disconnectedSinceMs
+        val elapsed = SystemClock.elapsedRealtime() - disconnectedSinceMs
         if (elapsed >= MAX_RECONNECT_WINDOW_MS) {
             shutdownService()
             return
@@ -234,7 +299,7 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
                 }
             }
             reconnectRunnable = r
-            if (delay == 0L) r.run() else handler.postDelayed(r, delay)
+            if (delay == 0L) handler.post(r) else handler.postDelayed(r, delay)
         }
     }
 
@@ -243,6 +308,14 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
         reconnectRunnable = null
         giveUpRunnable?.let { handler.removeCallbacks(it) }
         giveUpRunnable = null
+        if (::giveUpPendingIntent.isInitialized) {
+            getSystemService(AlarmManager::class.java)?.let { am ->
+                try {
+                    am.cancel(giveUpPendingIntent)
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     private fun createChannel() {
@@ -271,8 +344,9 @@ class C506ForegroundService : Service(), C506BleManager.Listener {
     }
 
     private fun updateNotification(detail: String, force: Boolean = true) {
+        if (stoppedByUser || userStopped) return
         if (detail == lastNotifText) return
-        val now = android.os.SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
         if (!force && (now - lastNotifUpdateMs) < 1_000L) return
         lastNotifUpdateMs = now
         lastNotifText = detail

@@ -20,6 +20,8 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.Executors
 
 /**
  * Offline BLE GATT client for the Magene C506 (SRAP over CC05 / CC06).
@@ -30,6 +32,17 @@ import java.util.Locale
 object C506BleManager {
 
     enum class ConnState { DISCONNECTED, SCANNING, CONNECTING, HANDSHAKING, READY }
+    enum class ActionResult { STARTED, NOT_CONNECTED, BUSY }
+
+    private enum class GattOpKind { CHARACTERISTIC_WRITE, DESCRIPTOR_WRITE }
+
+    private data class GattOp(
+        val kind: GattOpKind,
+        val uuid: UUID,
+        val tag: String? = null,
+        val onComplete: ((Boolean) -> Unit)? = null,
+        val execute: () -> Boolean
+    )
 
     interface Listener {
         fun onStateChanged(state: ConnState, detail: String)
@@ -56,18 +69,22 @@ object C506BleManager {
     private const val MAX_LOG_LINES = 200
     private const val SCAN_TIMEOUT_MS = 12_000L
     private const val MTU_TIMEOUT_MS = 3_000L
-    private const val HANDSHAKE_TIMEOUT_MS = 6_000L
+    private const val HANDSHAKE_TIMEOUT_MS = 12_000L
     private const val GATT_OP_TIMEOUT_MS = 4_000L
+    private const val TAG_AGNSS_BULK = "agnss_bulk"
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val syncIoExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "c506-sync-io").apply { isDaemon = true }
+    }
     private val listeners = mutableSetOf<Listener>()
     private val logHistory = ArrayDeque<String>(MAX_LOG_LINES)
-    private val gattQueue = ArrayDeque<() -> Boolean>()
+    private val gattQueue = ArrayDeque<GattOp>()
     // Accessed exclusively on mainHandler
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
     private var gattQueueBusy = false
-    private var currentOpId = 0L
+    private var activeGattOp: GattOp? = null
     private var gattOpTimeoutRunnable: Runnable? = null
     private var scanTimeoutRunnable: Runnable? = null
     private var mtuTimeoutRunnable: Runnable? = null
@@ -106,6 +123,9 @@ object C506BleManager {
         private set
     @Volatile var statusDetail: String = "Not connected"
         private set
+
+    val isTransferBusy: Boolean
+        get() = fitDownloader?.isBusy == true || agnssUploader?.isBusy == true || pendingRideQueue.isNotEmpty()
 
     fun init(context: Context) {
         val ctx = context.applicationContext
@@ -183,6 +203,19 @@ object C506BleManager {
             if ((muted && current.contains(packageName)) || (!muted && !current.contains(packageName))) return
             val updated = current.toMutableSet()
             if (muted) updated.add(packageName) else updated.remove(packageName)
+            cachedMutedApps = updated
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putStringSet(KEY_MUTED_APPS, updated).apply()
+        }
+    }
+
+    fun setAppsMuted(context: Context, packages: Collection<String>, muted: Boolean) {
+        if (packages.isEmpty()) return
+        synchronized(prefsLock) {
+            ensurePrefsLoaded(context)
+            val updated = cachedMutedApps.toMutableSet()
+            val changed = if (muted) updated.addAll(packages) else updated.removeAll(packages.toSet())
+            if (!changed) return
             cachedMutedApps = updated
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit().putStringSet(KEY_MUTED_APPS, updated).apply()
@@ -300,14 +333,18 @@ object C506BleManager {
                     name.contains("Magene", ignoreCase = true)
                 if (matchesMagene && seen.add(addr)) {
                     log("Found: $name ($addr) RSSI=${result.rssi}")
+                    val scanCb = this
                     mainHandler.post {
+                        if (activeScanCallback !== scanCb) return@post
                         listeners.forEach { it.onDeviceFound(dev, name, result.rssi) }
                     }
                 }
             }
 
             override fun onScanFailed(errorCode: Int) {
+                val scanCb = this
                 mainHandler.post {
+                    if (activeScanCallback !== scanCb) return@post
                     scanTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
                     scanTimeoutRunnable = null
                     activeScanCallback = null
@@ -340,8 +377,12 @@ object C506BleManager {
         }
     }
 
-    @SuppressLint("MissingPermission")
     fun stopScan() {
+        stopScanInternal(resetState = true)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopScanInternal(resetState: Boolean) {
         scanTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         scanTimeoutRunnable = null
         val cb = activeScanCallback
@@ -358,7 +399,7 @@ object C506BleManager {
                 }
             }
         }
-        if (state == ConnState.SCANNING) {
+        if (resetState && state == ConnState.SCANNING) {
             updateState(ConnState.DISCONNECTED, "Not connected")
         }
     }
@@ -367,13 +408,13 @@ object C506BleManager {
     fun connect(context: Context, device: BluetoothDevice, autoConnect: Boolean = false) {
         init(context)
         val ctx = appContext ?: return
-        stopScan()
-        mainHandler.post {
+        val action = Runnable {
+            stopScanInternal(resetState = false)
             val bm = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
             if (bm.adapter?.isEnabled != true) {
                 log("Cannot connect: Bluetooth is off")
                 updateState(ConnState.DISCONNECTED, "Bluetooth is off")
-                return@post
+                return@Runnable
             }
 
             disconnectImmediate()
@@ -403,6 +444,7 @@ object C506BleManager {
                 updateState(ConnState.DISCONNECTED, "Permission denied")
             }
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
     }
 
     @SuppressLint("MissingPermission")
@@ -428,10 +470,18 @@ object C506BleManager {
 
     @SuppressLint("MissingPermission")
     private fun disconnectImmediate() {
+        val wasSaving = fitDownloader?.isSaving == true
+        val wasBleTransfer = fitDownloader?.isBleTransferActive == true ||
+            agnssUploader?.isBusy == true ||
+            pendingRideQueue.isNotEmpty()
+        val wasListing = fitDownloader?.isListing == true
+
         pendingRideQueue.clear()
         batchTotal = 1
         batchCurrent = 1
-        fitDownloader?.cancel(sendAbort = false)
+        if (!wasSaving) {
+            fitDownloader?.cancel(sendAbort = false)
+        }
         agnssUploader?.cancel()
         clearQueueLocked()
         mtuTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -451,6 +501,11 @@ object C506BleManager {
                 it.close()
             } catch (_: SecurityException) {
             }
+        }
+        if (wasBleTransfer && !wasSaving) {
+            notifyError("Disconnected during transfer")
+        } else if (wasListing) {
+            notifyError("Disconnected while loading rides")
         }
     }
 
@@ -478,7 +533,7 @@ object C506BleManager {
             message,
             sanitize = sanitize
         )
-        enqueueGattOp {
+        enqueueCharWrite(SrapProtocol.CC05_CONTROL_UUID) {
             // Never log raw notification payload bytes to memory or clipboard
             log("TX NOTIFY [origin=${SrapProtocol.originLabel(origin)}] (${pkt.size}B)")
             writeCharacteristicNoResp(cc05, pkt)
@@ -490,7 +545,7 @@ object C506BleManager {
         val info = nodeInfo
         if (state != ConnState.READY || info == null) return false
         val pkt = SrapProtocol.buildPhoneIncoming(info.primaryNodeAddress, caller, negotiatedMtu)
-        enqueueGattOp {
+        enqueueCharWrite(SrapProtocol.CC05_CONTROL_UUID) {
             // Never log raw caller ID bytes to memory or clipboard
             log("TX CALL INCOMING (${pkt.size}B)")
             writeCharacteristicNoResp(cc05, pkt)
@@ -502,7 +557,7 @@ object C506BleManager {
         val info = nodeInfo
         if (state != ConnState.READY || info == null) return false
         val pkt = SrapProtocol.buildPhoneHangup(info.primaryNodeAddress)
-        enqueueGattOp {
+        enqueueCharWrite(SrapProtocol.CC05_CONTROL_UUID) {
             log("TX CALL HANGUP (${pkt.size}B)")
             writeCharacteristicNoResp(cc05, pkt)
         }
@@ -517,11 +572,11 @@ object C506BleManager {
         }
         val ts = SrapProtocol.buildWriteTimestamp(info.primaryNodeAddress)
         val tz = SrapProtocol.buildWriteTimeZone(info.primaryNodeAddress)
-        enqueueGattOp {
+        enqueueCharWrite(SrapProtocol.CC05_CONTROL_UUID) {
             log("TX TIME: ${SrapProtocol.bytesToHex(ts)}")
             writeCharacteristicNoResp(cc05, ts)
         }
-        enqueueGattOp {
+        enqueueCharWrite(SrapProtocol.CC05_CONTROL_UUID) {
             log("TX TZ:   ${SrapProtocol.bytesToHex(tz)}")
             writeCharacteristicNoResp(cc05, tz)
         }
@@ -575,8 +630,14 @@ object C506BleManager {
             context = ctx,
             log = { log(it) },
             sendControl = { pkt ->
-                enqueueGattOp { writeCharacteristicNoResp(cc05, pkt) }
-                true
+                if (bluetoothGatt == null || cc05 == null) {
+                    false
+                } else {
+                    enqueueCharWrite(SrapProtocol.CC05_CONTROL_UUID) {
+                        writeCharacteristicNoResp(cc05, pkt)
+                    }
+                    true
+                }
             },
             onProgress = { label, cur, total -> notifyProgress(formatBatchLabel(label), cur, total) },
             onSaved = { path, uri, size ->
@@ -622,7 +683,7 @@ object C506BleManager {
             log("Cannot list rides: not ready")
             return false
         }
-        if (agnssUploader?.isBusy == true || fitDownloader?.isBusy == true) {
+        if (isTransferBusy) {
             log("Cannot list rides: transfer already in progress")
             return false
         }
@@ -632,6 +693,36 @@ object C506BleManager {
             mainHandler.post { onResult?.invoke(files) }
         }
         return true
+    }
+
+    fun syncNewRides(context: Context): ActionResult {
+        init(context)
+        val ctx = appContext ?: return ActionResult.NOT_CONNECTED
+        if (state != ConnState.READY || nodeInfo == null) return ActionResult.NOT_CONNECTED
+        if (isTransferBusy) return ActionResult.BUSY
+        notifyProgress("Checking for new rides...", 0, 1)
+        val started = requestRideList(SrapProtocol.FILE_TYPE_FIT) { files ->
+            syncIoExecutor.execute {
+                val localNames = C506FitDownloader.listDownloadedFileNames(ctx)
+                val newFiles = C506FitDownloader.sortRidesNewestFirst(
+                    files.filter { key -> !localNames.contains(C506FitDownloader.normalizeFitName(key)) }
+                )
+                mainHandler.post {
+                    if (state != ConnState.READY) {
+                        notifyError("Disconnected while checking rides")
+                    } else if (newFiles.isEmpty()) {
+                        notifyComplete("All caught up — no new rides", null, null)
+                    } else if (!downloadRideQueue(newFiles, SrapProtocol.FILE_TYPE_FIT)) {
+                        notifyError("Could not start ride downloads")
+                    }
+                }
+            }
+        }
+        if (!started) {
+            notifyError("Could not request ride list")
+            return ActionResult.BUSY
+        }
+        return ActionResult.STARTED
     }
 
     fun downloadRide(fileName: String, fileType: Byte = SrapProtocol.FILE_TYPE_FIT): Boolean =
@@ -644,7 +735,7 @@ object C506BleManager {
             log("Cannot download rides: not ready")
             return false
         }
-        if (agnssUploader?.isBusy == true || fitDownloader?.isBusy == true) {
+        if (isTransferBusy) {
             log("Cannot download rides: transfer already in progress")
             return false
         }
@@ -667,8 +758,16 @@ object C506BleManager {
             log("Cannot upload AGNSS: not ready")
             return false
         }
-        if (fitDownloader?.isBusy == true || agnssUploader?.isBusy == true) {
+        if (isTransferBusy) {
             log("Cannot upload AGNSS: transfer already in progress")
+            return false
+        }
+        if (bytes.isEmpty()) {
+            notifyError("Selected AGNSS file is empty")
+            return false
+        }
+        if (bytes.size > C506AgnssUploader.MAX_AGNSS_BYTES) {
+            notifyError("AGNSS file exceeds ${C506AgnssUploader.MAX_AGNSS_BYTES / (1024 * 1024)} MB limit")
             return false
         }
         batchTotal = 1
@@ -677,8 +776,23 @@ object C506BleManager {
         notifyProgress("Starting AGNSS upload...", 0, 1)
         val uploader = agnssUploader ?: C506AgnssUploader(
             log = { log(it) },
-            sendControl = { pkt -> enqueueGattOp { writeCharacteristicNoResp(cc05, pkt) } },
-            sendBulk = { pkt -> enqueueGattOp { writeCharacteristicNoResp(cc06 ?: cc05, pkt) } },
+            sendControl = { pkt ->
+                enqueueCharWrite(SrapProtocol.CC05_CONTROL_UUID) {
+                    writeCharacteristicNoResp(cc05, pkt)
+                }
+            },
+            sendBulk = { pkt, onSent ->
+                val targetUuid = (cc06 ?: cc05)?.uuid ?: SrapProtocol.CC06_BULK_UUID
+                enqueueGattOp(
+                    GattOp(
+                        kind = GattOpKind.CHARACTERISTIC_WRITE,
+                        uuid = targetUuid,
+                        tag = TAG_AGNSS_BULK,
+                        onComplete = onSent,
+                        execute = { writeCharacteristicNoResp(cc06 ?: cc05, pkt) }
+                    )
+                )
+            },
             onProgress = { cur, total -> notifyProgress("Uploading AGNSS", cur, total) },
             onComplete = {
                 setHighSpeedTransfer(false)
@@ -686,6 +800,7 @@ object C506BleManager {
                 notifyComplete("AGNSS upload complete", null, null)
             },
             onError = { err ->
+                cancelQueuedOpsByTag(TAG_AGNSS_BULK)
                 setHighSpeedTransfer(false)
                 log("AGNSS ERROR: $err")
                 notifyError(err)
@@ -702,6 +817,7 @@ object C506BleManager {
         setHighSpeedTransfer(false)
         fitDownloader?.cancel(sendAbort = true)
         agnssUploader?.cancel()
+        cancelQueuedOpsByTag(TAG_AGNSS_BULK)
         log("Transfer cancelled by user")
         notifyError("Cancelled")
     }
@@ -709,12 +825,26 @@ object C506BleManager {
     private fun clearQueueLocked() {
         gattOpTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         gattOpTimeoutRunnable = null
-        currentOpId++
+        activeGattOp = null
         gattQueue.clear()
         gattQueueBusy = false
     }
 
-    private fun enqueueGattOp(op: () -> Boolean) {
+    private fun cancelQueuedOpsByTag(tag: String) {
+        val action = Runnable {
+            val it = gattQueue.iterator()
+            while (it.hasNext()) {
+                if (it.next().tag == tag) it.remove()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
+    }
+
+    private fun enqueueCharWrite(uuid: UUID, execute: () -> Boolean) {
+        enqueueGattOp(GattOp(GattOpKind.CHARACTERISTIC_WRITE, uuid, execute = execute))
+    }
+
+    private fun enqueueGattOp(op: GattOp) {
         mainHandler.post {
             gattQueue.addLast(op)
             drainQueueLocked()
@@ -723,25 +853,28 @@ object C506BleManager {
 
     private fun drainQueueLocked() {
         if (gattQueueBusy) return
-        val next = gattQueue.removeFirstOrNull() ?: return
+        val op = gattQueue.removeFirstOrNull() ?: return
         gattQueueBusy = true
-        val opId = ++currentOpId
+        activeGattOp = op
         val started = try {
-            next()
+            op.execute()
         } catch (e: Exception) {
             log("GATT op error: ${e.message}")
             false
         }
         if (!started) {
+            activeGattOp = null
             gattQueueBusy = false
+            op.onComplete?.invoke(false)
             drainQueueLocked()
         } else {
             val timeout = Runnable {
-                if (currentOpId != opId) return@Runnable
+                if (activeGattOp !== op) return@Runnable
                 log("GATT op timeout — advancing queue")
                 gattOpTimeoutRunnable = null
+                activeGattOp = null
                 gattQueueBusy = false
-                currentOpId++
+                op.onComplete?.invoke(false)
                 drainQueueLocked()
             }
             gattOpTimeoutRunnable = timeout
@@ -749,14 +882,15 @@ object C506BleManager {
         }
     }
 
-    private fun completeQueueOp(opIdSnapshot: Long? = null) {
-        mainHandler.post {
-            if (opIdSnapshot != null && opIdSnapshot != currentOpId) return@post
-            gattOpTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-            gattOpTimeoutRunnable = null
-            gattQueueBusy = false
-            drainQueueLocked()
-        }
+    private fun completeActiveOpLocked(expectedKind: GattOpKind, uuid: UUID, success: Boolean) {
+        val op = activeGattOp ?: return
+        if (op.kind != expectedKind || op.uuid != uuid) return
+        gattOpTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        gattOpTimeoutRunnable = null
+        activeGattOp = null
+        gattQueueBusy = false
+        op.onComplete?.invoke(success)
+        drainQueueLocked()
     }
 
     @SuppressLint("MissingPermission")
@@ -782,25 +916,38 @@ object C506BleManager {
 
     @SuppressLint("MissingPermission")
     private fun enableNotify(gatt: BluetoothGatt, char: BluetoothGattCharacteristic) {
-        enqueueGattOp {
-            if (gatt !== bluetoothGatt) return@enqueueGattOp false
-            try {
-                gatt.setCharacteristicNotification(char, true)
-                val cccd = char.getDescriptor(SrapProtocol.CCCD_UUID) ?: return@enqueueGattOp false
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
-                        android.bluetooth.BluetoothStatusCodes.SUCCESS
-                } else {
-                    @Suppress("DEPRECATION")
-                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    @Suppress("DEPRECATION")
-                    gatt.writeDescriptor(cccd)
+        val charUuid = char.uuid
+        enqueueGattOp(
+            GattOp(
+                kind = GattOpKind.DESCRIPTOR_WRITE,
+                uuid = charUuid,
+                onComplete = { ok ->
+                    if (!ok && gatt === bluetoothGatt && state == ConnState.HANDSHAKING) {
+                        log("ERROR: Failed to enable notifications on $charUuid")
+                        disconnect("Notification setup failed")
+                    }
+                },
+                execute = {
+                    if (gatt !== bluetoothGatt) return@GattOp false
+                    try {
+                        gatt.setCharacteristicNotification(char, true)
+                        val cccd = char.getDescriptor(SrapProtocol.CCCD_UUID) ?: return@GattOp false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
+                                android.bluetooth.BluetoothStatusCodes.SUCCESS
+                        } else {
+                            @Suppress("DEPRECATION")
+                            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                            @Suppress("DEPRECATION")
+                            gatt.writeDescriptor(cccd)
+                        }
+                    } catch (e: SecurityException) {
+                        log("enableNotify SecurityException: ${e.message}")
+                        false
+                    }
                 }
-            } catch (e: SecurityException) {
-                log("enableNotify SecurityException: ${e.message}")
-                false
-            }
-        }
+            )
+        )
     }
 
     @SuppressLint("MissingPermission")
@@ -852,6 +999,7 @@ object C506BleManager {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     log("Connected! Requesting MTU 512...")
                     updateState(ConnState.HANDSHAKING, "Negotiating MTU...")
+                    armHandshakeTimeout(gatt)
                     try {
                         if (!gatt.requestMtu(512)) {
                             log("requestMtu returned false, discovering services...")
@@ -931,8 +1079,8 @@ object C506BleManager {
                 enableNotify(gatt, cc05!!)
                 cc06?.let { enableNotify(gatt, it) }
                 armHandshakeTimeout(gatt)
-                enqueueGattOp {
-                    if (gatt !== bluetoothGatt) return@enqueueGattOp false
+                enqueueCharWrite(SrapProtocol.CC05_CONTROL_UUID) {
+                    if (gatt !== bluetoothGatt) return@enqueueCharWrite false
                     val req = SrapProtocol.buildReadNodeBasicInfo(0)
                     log("TX HANDSHAKE: ${SrapProtocol.bytesToHex(req)}")
                     writeCharacteristicNoResp(cc05, req)
@@ -941,11 +1089,11 @@ object C506BleManager {
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            val opId = currentOpId
+            val uuid = descriptor.characteristic.uuid
             mainHandler.post {
                 if (gatt !== bluetoothGatt) return@post
-                log("Descriptor write ${descriptor.characteristic.uuid.toString().substring(4, 8)} status=$status")
-                completeQueueOp(opId)
+                log("Descriptor write ${uuid.toString().substring(4, 8)} status=$status")
+                completeActiveOpLocked(GattOpKind.DESCRIPTOR_WRITE, uuid, status == BluetoothGatt.GATT_SUCCESS)
             }
         }
 
@@ -954,10 +1102,10 @@ object C506BleManager {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            val opId = currentOpId
+            val uuid = characteristic.uuid
             mainHandler.post {
                 if (gatt !== bluetoothGatt) return@post
-                completeQueueOp(opId)
+                completeActiveOpLocked(GattOpKind.CHARACTERISTIC_WRITE, uuid, status == BluetoothGatt.GATT_SUCCESS)
             }
         }
 
@@ -988,7 +1136,7 @@ object C506BleManager {
         }
     }
 
-    private fun handleIncomingPacket(uuid: java.util.UUID, data: ByteArray) {
+    private fun handleIncomingPacket(uuid: UUID, data: ByteArray) {
         val shortUuid = uuid.toString().substring(4, 8).uppercase(Locale.US)
         val isBulk = data.size >= 4 && data[2] == SrapProtocol.RES_SYSTEM && data[3] == SrapProtocol.PAGE_COMMON_FILE
         if (!isBulk && listeners.size > 1) {
@@ -1000,24 +1148,26 @@ object C506BleManager {
         if (agnssUploader?.handlePacket(data) == true) {
             return
         }
-        SrapProtocol.parseNodeBasicInfo(data)?.let { info ->
-            handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-            handshakeTimeoutRunnable = null
-            nodeInfo = info
-            log("HANDSHAKE OK: nodeAddr=0x%02X nodeId=%d fw=%s mtu=%d".format(
-                Locale.US, info.primaryNodeAddress, info.nodeId, info.firmwareVersion, negotiatedMtu
-            ))
-            updateState(
-                ConnState.READY,
-                "Connected • addr=0x%02X • FW %s • MTU %d".format(
-                    Locale.US, info.primaryNodeAddress, info.firmwareVersion, negotiatedMtu
+        if (state == ConnState.HANDSHAKING) {
+            SrapProtocol.parseNodeBasicInfo(data)?.let { info ->
+                handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                handshakeTimeoutRunnable = null
+                nodeInfo = info
+                log("HANDSHAKE OK: nodeAddr=0x%02X nodeId=%d fw=%s mtu=%d".format(
+                    Locale.US, info.primaryNodeAddress, info.nodeId, info.firmwareVersion, negotiatedMtu
+                ))
+                updateState(
+                    ConnState.READY,
+                    "Connected • addr=0x%02X • FW %s • MTU %d".format(
+                        Locale.US, info.primaryNodeAddress, info.firmwareVersion, negotiatedMtu
+                    )
                 )
-            )
-            // Use low-power connection interval while idle relaying notifications
-            setHighSpeedTransfer(false)
-            if (appContext?.let { isAutoSyncTimeEnabled(it) } == true) {
-                log("Auto-syncing time after connect")
-                syncTime()
+                // Use low-power connection interval while idle relaying notifications
+                setHighSpeedTransfer(false)
+                if (appContext?.let { isAutoSyncTimeEnabled(it) } == true) {
+                    log("Auto-syncing time after connect")
+                    syncTime()
+                }
             }
         }
     }
